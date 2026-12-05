@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -86,8 +85,11 @@ class TestCheckResult:
     - skipped: 跳过数
     - covered_features: 测试覆盖的功能 ID 列表
     - uncovered_features: 未覆盖的功能 ID 列表
-    - test_output_tail: 测试输出末尾（诊断用）
-    - duration_sec: 执行耗时（秒）
+    - test_output_tail: Verify 保存的测试输出末尾（诊断用）
+    - duration_sec: Verify 证据记录的执行耗时（秒）
+    - status: passed/failed/unverifiable/not_applicable
+    - returncode: Verify 进程退出码；None 表示没有真实进程证据
+    - evidence_ids: Verify 证据 ID，供上层审计
     """
 
     test_command: str = ""
@@ -98,6 +100,11 @@ class TestCheckResult:
     uncovered_features: List[str] = field(default_factory=list)
     test_output_tail: str = ""
     duration_sec: float = 0.0
+    status: str = "unverifiable"
+    returncode: Optional[int] = None
+    total: int = 0
+    evidence_ids: List[str] = field(default_factory=list)
+    error_code: str = ""
 
 
 @dataclass
@@ -873,6 +880,7 @@ class DocCodeConsistencyChecker:
         doc_paths: Optional[Dict[str, Path]] = None,
         test_command: str = "",
         test_timeout_sec: float = 600.0,
+        test_evidence: Optional[Dict[str, Any]] = None,
     ):
         """构造检查器。
 
@@ -880,13 +888,17 @@ class DocCodeConsistencyChecker:
             project_root: 项目根目录
             doc_paths: 文档路径字典，键为文档类型（prd/architecture/spec/test_plan），
                        值为文档文件路径。如果为 None，则自动在项目根目录下搜索
-            test_command: 测试执行命令（空字符串则跳过测试检查）
-            test_timeout_sec: 测试执行超时时间（秒）
+            test_command: Verify 实际执行的命令，仅用于报告；本类不再执行它
+            test_timeout_sec: 旧接口保留字段，不用于发起任何子进程
+            test_evidence: Verify 已落盘/已核验的结构化测试结果。没有该
+                输入时 D3=unverifiable，绝不在 Review 阶段自行补跑测试。
         """
         self._project_root = Path(project_root).resolve()
         self._doc_paths = doc_paths or {}
         self._test_command = test_command
         self._test_timeout = max(10.0, float(test_timeout_sec))
+        self._test_evidence = dict(test_evidence or {})
+        self._test_result_cache: Optional[TestCheckResult] = None
 
         # 缓存：代码扫描结果
         self._symbols: List[CodeSymbol] = []
@@ -1148,64 +1160,71 @@ class DocCodeConsistencyChecker:
     # ------------------------------------------------------------------ #
 
     def check_test_correctness(self) -> TestCheckResult:
-        """D3: 测试正确性检查。
+        """D3: 核验 Verify 证据并检查功能覆盖，不执行任何测试子进程。
 
-        执行测试命令，解析通过/失败/跳过数量，
-        并检查测试是否覆盖文档中定义的功能。
-
-        Returns:
-            TestCheckResult: 测试正确性检查结果
+        ``test_evidence`` 必须包含 status/returncode/counts。Review 不信任
+        单独的 test_command 或输出关键词：rc=0 但 total/passed 为 0、计数
+        无法解析、证据缺失或状态冲突均为 unverifiable。
         """
-        if not self._test_command:
-            return TestCheckResult(
-                test_command="(未配置测试命令)",
-                test_output_tail="跳过测试执行：未配置测试命令",
-            )
+        if self._test_result_cache is not None:
+            return self._test_result_cache
         if not self._docs_parsed:
             self._parse_documents()
 
-        # 执行测试命令
-        passed, failed, skipped = 0, 0, 0
-        test_output = ""
-        duration = 0.0
+        evidence = self._test_evidence
+        if not evidence:
+            result = TestCheckResult(
+                test_command=self._test_command or "(未提供)",
+                test_output_tail=(
+                    "D3 不可验证：Review 不执行测试，且没有 Verify 测试证据；"
+                    "请先完成 Verify 并保存真实测试结果"
+                ),
+                status="unverifiable",
+                returncode=None,
+                error_code="missing_verify_test_evidence",
+            )
+            self._test_result_cache = result
+            return result
 
         try:
-            start_time = time.time()
-            proc = subprocess.run(
-                self._test_command,
-                shell=True,
-                cwd=str(self._project_root),
-                capture_output=True,
-                text=True,
-                timeout=self._test_timeout,
-                check=False,
-                env=os.environ.copy(),
-            )
-            duration = time.time() - start_time
-            test_output = proc.stdout + "\n" + proc.stderr
-            # 解析测试结果：分别使用独立正则匹配 passed / failed / skipped
-            # 支持 pytest / unittest / mocha / jest 等格式的 summary 行
-            combined_output = proc.stdout + "\n" + proc.stderr
-            passed_match = re.search(r"(\d+)\s+passed", combined_output, re.IGNORECASE)
-            failed_match = re.search(r"(\d+)\s+failed", combined_output, re.IGNORECASE)
-            skipped_match = re.search(r"(\d+)\s+skipped", combined_output, re.IGNORECASE)
-            if passed_match:
-                passed = int(passed_match.group(1))
-            if failed_match:
-                failed = int(failed_match.group(1))
-            if skipped_match:
-                skipped = int(skipped_match.group(1))
-        except subprocess.TimeoutExpired:
-            return TestCheckResult(
+            passed = int(evidence.get("passed", 0) or 0)
+            failed = int(evidence.get("failed", 0) or 0)
+            skipped = int(evidence.get("skipped", 0) or 0)
+            total = int(evidence.get("total", passed + failed + skipped) or 0)
+            returncode_raw = evidence.get("returncode")
+            returncode = int(returncode_raw) if returncode_raw is not None else None
+            duration = float(evidence.get("duration_sec", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            result = TestCheckResult(
                 test_command=self._test_command,
-                test_output_tail=f"测试超时（>{self._test_timeout}s）",
-                duration_sec=self._test_timeout,
+                status="unverifiable",
+                returncode=None,
+                error_code="invalid_verify_test_counts",
+                test_output_tail="Verify 测试计数字段不是合法整数",
             )
-        except OSError as e:
-            return TestCheckResult(
-                test_command=self._test_command,
-                test_output_tail=f"测试执行失败: {e}",
-            )
+            self._test_result_cache = result
+            return result
+
+        status = str(evidence.get("status", "unverifiable") or "unverifiable").lower()
+        output_tail = str(
+            evidence.get("output_tail", evidence.get("test_output_tail", "")) or ""
+        )
+        evidence_ids = [str(item) for item in evidence.get("evidence_ids", []) if item]
+        if status in ("not_applicable", "skipped"):
+            # N/A 只有在 Verify/上层显式提供批准状态时才可保留；它仍会
+            # 产生 D3 缺口，不能被当成“测试通过”。
+            status = "not_applicable"
+        elif status == "failed" or returncode not in (0, None) or failed > 0:
+            status = "failed"
+        elif (
+            status == "passed"
+            and returncode == 0
+            and failed == 0
+            and (passed > 0 or total > 0)
+        ):
+            status = "passed"
+        else:
+            status = "unverifiable"
 
         # 检查功能覆盖：扫描测试文件中是否提及功能 ID
         covered_features: List[str] = []
@@ -1214,7 +1233,7 @@ class DocCodeConsistencyChecker:
             fid = feature["feature_id"]
             fname = feature["feature_name"]
             # 在测试输出中搜索功能 ID 或功能名称
-            if fid.lower() in test_output.lower() or fname.lower() in test_output.lower():
+            if fid.lower() in output_tail.lower() or fname.lower() in output_tail.lower():
                 covered_features.append(fid)
             else:
                 # 扫描测试文件内容
@@ -1240,16 +1259,23 @@ class DocCodeConsistencyChecker:
                 else:
                     uncovered_features.append(fid)
 
-        return TestCheckResult(
+        result = TestCheckResult(
             test_command=self._test_command,
             passed=passed,
             failed=failed,
             skipped=skipped,
+            total=total,
             covered_features=covered_features,
             uncovered_features=uncovered_features,
-            test_output_tail=test_output[-2000:],
+            test_output_tail=output_tail[-2000:],
             duration_sec=duration,
+            status=status,
+            returncode=returncode,
+            evidence_ids=evidence_ids,
+            error_code="" if status == "passed" else "verify_test_" + status,
         )
+        self._test_result_cache = result
+        return result
 
     # ------------------------------------------------------------------ #
     # D4: 验收标准满足检查                                                #
@@ -1296,9 +1322,9 @@ class DocCodeConsistencyChecker:
                 if status == "satisfied":
                     break
 
-            # 策略2: 如果代码未匹配，在测试输出中搜索
-            if status != "satisfied" and self._test_command:
-                # 获取测试输出（复用 check_test_correctness 的结果）
+            # 策略2: 如果代码未匹配，只在 Verify 已保存的测试输出中搜索。
+            # check_test_correctness 有进程内缓存，D4 不会再次执行测试。
+            if status != "satisfied" and self._test_evidence:
                 test_result = self.check_test_correctness()
                 test_output = test_result.test_output_tail
                 for kw in keywords:
@@ -1538,19 +1564,32 @@ class DocCodeConsistencyChecker:
                 ))
 
         # D3 缺口：测试失败或未覆盖
-        if test_result.failed > 0:
+        if test_result.status == "failed" or test_result.failed > 0:
             gaps.append(GapItem(
                 dimension="D3 测试正确性",
                 description=f"测试失败：{test_result.failed} failed / {test_result.passed} passed",
                 priority="P0",
                 suggestion="修复失败的测试用例",
             ))
-        if test_result.passed == 0 and test_result.failed == 0:
+        elif test_result.status != "passed":
+            # 缺失证据、0 测试、输出不可解析和 N/A 都不能被当成通过。
             gaps.append(GapItem(
                 dimension="D3 测试正确性",
-                description="无测试执行结果（可能未配置测试命令或测试为空）",
-                priority="P1",
-                suggestion="配置并执行测试命令",
+                description=(
+                    "测试结果不可验证或未获 N/A 批准："
+                    f"status={test_result.status}，{test_result.passed} passed / "
+                    f"{test_result.failed} failed / {test_result.skipped} skipped；"
+                    f"{test_result.error_code or '无可靠 Verify 证据'}"
+                ),
+                priority="P0",
+                suggestion="先运行 Verify 并提供真实、可解析的测试证据；不得由 Review 自行补跑",
+            ))
+        elif test_result.passed == 0 and test_result.total == 0:
+            gaps.append(GapItem(
+                dimension="D3 测试正确性",
+                description="测试通过计数为 0，不能证明执行了有效测试",
+                priority="P0",
+                suggestion="补充并执行至少一个真实测试",
             ))
         for fid in test_result.uncovered_features:
             gaps.append(GapItem(

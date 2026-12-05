@@ -53,6 +53,7 @@ class LoopKernel:
         memory: UnifiedMemoryLayerProtocol,
         scheduler: LoopScheduler,
         log: Optional[Callable[[str, str], None]] = None,
+        run_id: Optional[str] = None,
     ) -> None:
         """构造 LoopKernel。
 
@@ -64,6 +65,7 @@ class LoopKernel:
             memory: 统一 Memory 层组件。
             scheduler: Loop 调度器。
             log: 日志回调函数（可选）。
+            run_id: 插件已创建的运行 ID；缺省时保留旧行为自动生成。
         """
         self._config = config
         self._discovery_probe = discovery_probe
@@ -73,7 +75,7 @@ class LoopKernel:
         self._scheduler = scheduler
         self._log = log
 
-        self._run_id: str = uuid.uuid4().hex[:12]
+        self._run_id: str = run_id or uuid.uuid4().hex[:12]
         self._events: List[LoopEvent] = []
         self._human_checkpoints: List[Dict[str, Any]] = []
         self._stop_requested: bool = False
@@ -415,6 +417,7 @@ class LoopKernel:
             f"- final_status: {final_status}\n"
             f"- duration_sec: {duration_sec:.2f}\n"
             f"- token_used: {token_used}\n"
+            f"- commit_status: {self._config.extra.get('commit_status', 'not_requested')}\n"
             f"- committed_count: {self._committed_count}\n"
             f"- human_checkpoints: {len(self._human_checkpoints)}\n"
         )

@@ -530,6 +530,15 @@ class TestWorkflowLoopController(unittest.TestCase):
                             "prd_path": str(prd_path),
                             "architecture_path": str(arch_path),
                             "test_command": test_command,
+                            # 新合同要求 Review 只消费真实 Verify 摘要；
+                            # 该旧测试用受控 stage executor 模拟已执行的
+                            # 2 个测试，必须显式提供 rc/status/total。
+                            "test_status": "passed",
+                            "test_returncode": 0,
+                            "test_passed": 2,
+                            "test_failed": 0,
+                            "test_skipped": 0,
+                            "tests_total": 2,
                         },
                     )
                     handler = ReviewHandler()

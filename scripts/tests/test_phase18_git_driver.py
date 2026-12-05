@@ -174,32 +174,28 @@ class TestGitDriverCommit(unittest.TestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_09_commit_empty_fails(self):
-        """空 commit message 应失败。"""
-        result = self.driver.commit("")
+        """空 commit message 应失败；即使提供路径也不能提交。"""
+        (self.tmpdir / "new.txt").write_text("hello", encoding="utf-8")
+        result = self.driver.commit_paths("", ["new.txt"])
         self.assertFalse(result.success)
 
-    def test_10_commit_no_changes_fails(self):
-        """工作区干净时 commit 应失败（避免空 commit）。"""
+    def test_10_commit_without_paths_is_rejected(self):
+        """旧无清单 commit 不再允许全仓提交。"""
         result = self.driver.commit("test commit")
         self.assertFalse(result.success)
-        # 错误信息中应包含"干净"或"无变更"
-        combined = result.error_message.lower() + result.stderr.lower()
-        self.assertTrue(
-            "干净" in combined or "nothing" in combined or "无变更" in combined,
-            f"错误信息不明确: {combined}"
-        )
+        self.assertIn(result.error_code, ("paths_required", "no_changes_for_paths"))
 
-    def test_11_commit_with_changes_succeeds(self):
-        """有变更时 commit 应成功。"""
+    def test_11_commit_with_explicit_paths_succeeds(self):
+        """只有明确路径可以 stage/commit。"""
         (self.tmpdir / "new.txt").write_text("hello", encoding="utf-8")
-        result = self.driver.commit("add new.txt")
-        self.assertTrue(result.success)
+        result = self.driver.commit_paths("add new.txt", ["new.txt"])
+        self.assertTrue(result.success, result.error_message)
 
     def test_12_commit_uses_custom_author(self):
         """commit 使用自定义 author（环境变量注入，不修改全局配置）。"""
         (self.tmpdir / "author_test.txt").write_text("x", encoding="utf-8")
-        result = self.driver.commit("test author")
-        self.assertTrue(result.success)
+        result = self.driver.commit_paths("test author", ["author_test.txt"])
+        self.assertTrue(result.success, result.error_message)
         # 验证：log 中 author 是自定义的
         log_result = subprocess.run(
             ["git", "log", "-1", "--format=%an <%ae>"],
@@ -215,7 +211,7 @@ class TestGitDriverCommit(unittest.TestCase):
         """多次 commit 后 git log 行数增加。"""
         for i in range(3):
             (self.tmpdir / f"file{i}.txt").write_text(f"content {i}", encoding="utf-8")
-            r = self.driver.commit(f"add file{i}")
+            r = self.driver.commit_paths(f"add file{i}", [f"file{i}.txt"])
             self.assertTrue(r.success)
         log = self.driver.log_last_n(10)
         # 应有 1 init + 3 new = 4 条
@@ -247,7 +243,7 @@ class TestGitDriverDiffStats(unittest.TestCase):
         # 添加新文件
         (self.tmpdir / "f.txt").write_text("line1\nline2\nline3\n", encoding="utf-8")
         # 提交
-        result = self.driver.commit("add f.txt")
+        result = self.driver.commit_paths("add f.txt", ["f.txt"])
         self.assertTrue(result.success)
         # 验证：从 init_sha 到 HEAD 的 diff
         stats = self.driver.diff_stats(since_commit=init_sha)
@@ -265,7 +261,7 @@ class TestGitDriverDiffStats(unittest.TestCase):
         # 修改 README.md（原 1 行 → 新 3 行）
         (self.tmpdir / "README.md").write_text("a\nb\nc\n", encoding="utf-8")
         # 提交
-        self.driver.commit("modify")
+        self.driver.commit_paths("modify", ["README.md"])
         # 验证：lines_added > 0
         stats = self.driver.diff_stats(since_commit=init_sha)
         self.assertGreater(stats.lines_added, 0)
@@ -285,36 +281,31 @@ class TestGitDriverRollback(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def test_16_rollback_no_changes(self):
-        """无变更时 rollback 应返回成功且无快照。"""
+    def test_16_rollback_without_registered_manifest_fails_closed(self):
+        """无安全清单时 rollback 必须失败并保留现场。"""
         result = self.driver.rollback()
-        self.assertTrue(result.success)
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_code, "rollback_manifest_required")
 
-    def test_17_rollback_preserves_modified(self):
-        """rollback 应保留 modified 文件到 uncommitted 目录。"""
-        # 1. 创建修改
+    def test_17_snapshot_and_rollback_preserve_modified(self):
+        """只有完整快照清单登记后才允许限定路径回滚。"""
         (self.tmpdir / "modified.txt").write_text("modified content", encoding="utf-8")
-        # 2. rollback
+        snapshot_dir = self.tmpdir / ".gnhf" / "runs" / "test-run" / "snap-1"
+        snap = self.driver.snapshot_paths(["modified.txt"], snapshot_dir, task_id="t1")
+        self.assertTrue(snap.success, snap.error_message)
         result = self.driver.rollback()
-        self.assertTrue(result.success)
-        # 3. 验证：uncommitted 目录中有文件
-        uncommitted_root = self.tmpdir / ".gnhf" / "runs" / "test-run" / "uncommitted"
-        self.assertTrue(uncommitted_root.exists())
-        # 找到时间戳目录
-        snapshot_dirs = [d for d in uncommitted_root.iterdir() if d.is_dir()]
-        self.assertGreater(len(snapshot_dirs), 0)
-        # 验证 manifest.json 存在
-        manifest = snapshot_dirs[0] / "manifest.json"
+        self.assertTrue(result.success, result.error_message)
+        manifest = snapshot_dir / "manifest.json"
         self.assertTrue(manifest.exists())
 
     def test_18_rollback_undoes_tracked(self):
-        """rollback 后 tracked 文件的修改应被撤销。"""
-        # 修改 README.md（原内容 "# Test"）
+        """完整快照 + 当前哈希校验通过后才恢复 tracked 文件。"""
         (self.tmpdir / "README.md").write_text("# BAD CHANGE", encoding="utf-8")
-        # rollback
+        snapshot_dir = self.tmpdir / ".gnhf" / "runs" / "test-run" / "snap-readme"
+        snap = self.driver.snapshot_paths(["README.md"], snapshot_dir, task_id="t1")
+        self.assertTrue(snap.success, snap.error_message)
         result = self.driver.rollback()
-        self.assertTrue(result.success)
-        # 验证：README.md 恢复为原内容
+        self.assertTrue(result.success, result.error_message)
         content = (self.tmpdir / "README.md").read_text(encoding="utf-8")
         self.assertEqual(content, "# Test")
 
@@ -335,17 +326,14 @@ class TestGitDriverRestoreUncommitted(unittest.TestCase):
 
     def test_19_restore_uncommitted_works(self):
         """restore_uncommitted() 应能恢复文件。"""
-        # 1. 制造变更 + rollback
+        # 1. 明确快照后再 rollback，并从指定 manifest 恢复
         (self.tmpdir / "to_restore.txt").write_text("restore me", encoding="utf-8")
+        snapshot_dir = self.tmpdir / ".gnhf" / "runs" / "test-run" / "snap-restore"
+        snap = self.driver.snapshot_paths(["to_restore.txt"], snapshot_dir, task_id="t1")
+        self.assertTrue(snap.success, snap.error_message)
         self.driver.rollback()
-        # 2. 找到 manifest
-        uncommitted_root = self.tmpdir / ".gnhf" / "runs" / "test-run" / "uncommitted"
-        snapshot_dirs = [d for d in uncommitted_root.iterdir() if d.is_dir()]
-        manifest = snapshot_dirs[0] / "manifest.json"
-        # 3. 删除原文件模拟
-        # 实际上 rollback 后原文件已被 checkout 撤销
-        # 但 snapshot 目录中保留了 untracked 文件
-        # 4. restore
+        manifest = snapshot_dir / "manifest.json"
+        # 2. restore
         result = self.driver.restore_uncommitted(manifest)
         self.assertTrue(result.success)
 
@@ -381,7 +369,7 @@ class TestGitDriverLog(unittest.TestCase):
         # 多 commit 几次
         for i in range(3):
             (self.tmpdir / f"f{i}.txt").write_text("x", encoding="utf-8")
-            self.driver.commit(f"commit {i}")
+            self.driver.commit_paths(f"commit {i}", [f"f{i}.txt"])
         log = self.driver.log_last_n(2)
         self.assertEqual(len(log), 2)
 

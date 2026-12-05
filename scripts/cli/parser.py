@@ -12,6 +12,7 @@
 
 import argparse
 from pathlib import Path
+from typing import Optional
 
 
 def _str_to_bool(value: str) -> bool:
@@ -35,6 +36,139 @@ def _str_to_bool(value: str) -> bool:
     if lower in ("false", "0", "no"):
         return False
     raise argparse.ArgumentTypeError(f"无效布尔值：{value}（期望 true/false）")
+
+
+def _bounded_int(minimum: int, maximum: int):
+    """生成闭区间整数参数校验器（argparse 错误码为 2）。"""
+
+    def parse(value: str) -> int:
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError) as exc:
+            raise argparse.ArgumentTypeError(f"必须是整数：{value}") from exc
+        if not minimum <= parsed <= maximum:
+            raise argparse.ArgumentTypeError(
+                f"必须在 [{minimum}, {maximum}] 范围内：{parsed}"
+            )
+        return parsed
+
+    parse.__name__ = f"int_{minimum}_{maximum}"
+    return parse
+
+
+def validate_fusion_args(args, project_root: Optional[Path] = None):
+    """校验编程式 Namespace 中的 Fusion 参数，返回错误信息或 None。
+
+    argparse 的 type 已覆盖真实 CLI；此辅助函数让 facade 对旧测试构造的
+    Namespace 和第三方调用方执行同样的范围/路径检查。
+    """
+    ranges = (
+        ("claim_lease_seconds", 1800, 60, 86400),
+        ("task_max_attempts", 3, 1, 20),
+        ("max_fix_attempts", 2, 0, 5),
+        ("max_review_rounds", 2, 1, 5),
+        ("lifecycle_max_iterations", 3, 1, 10),
+    )
+    for name, default, minimum, maximum in ranges:
+        value = getattr(args, name, default)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int):
+            return f"--{name.replace('_', '-')} 必须是整数，收到 {value!r}"
+        if not minimum <= value <= maximum:
+            return (
+                f"--{name.replace('_', '-')} 必须在 "
+                f"[{minimum}, {maximum}] 范围内：{value}"
+            )
+
+    tasklist_file = getattr(args, "tasklist_file", None)
+    if tasklist_file and getattr(args, "tasklist_id", None):
+        return "--tasklist-file 与 --tasklist-id 互斥，不能同时使用"
+    explicit_tasklist_id = getattr(args, "tasklist_id", None)
+    if explicit_tasklist_id:
+        # 与 TaskListManager 使用同一路径组件规则，在创建 run 前把非法
+        # 存储 ID 归类为参数错误 2，而不是执行期错误 1。
+        try:
+            from task_list_manager import safe_tasklist_id
+
+            safe_tasklist_id(str(explicit_tasklist_id))
+        except (ValueError, TypeError) as exc:
+            return "--tasklist-id 非法：%s" % exc
+    if tasklist_file:
+        source_path = Path(tasklist_file).expanduser()
+        if project_root is not None and not source_path.is_absolute():
+            source_path = project_root / source_path
+        if not source_path.is_file():
+            return (
+                "--tasklist-file 指定文件不存在或不是普通文件："
+                f"{source_path}"
+            )
+
+    if project_root is not None:
+        root = project_root.resolve()
+
+        def _inside_root(path_value: str, flag: str, *, allow_external_absolute: bool):
+            path = Path(path_value).expanduser()
+            if path.is_absolute():
+                if allow_external_absolute:
+                    return None
+                candidate = path.resolve()
+            else:
+                candidate = (root / path).resolve()
+            if not allow_external_absolute and root not in candidate.parents and candidate != root:
+                return f"{flag} 不能通过 '..' 或绝对路径越出项目根：{path_value}"
+            if not path.is_absolute() and ".." in path.parts:
+                # resolve 已能捕获越界；这里也拒绝仍在 root 内的显式 ..，保持审计路径直观。
+                if root not in candidate.parents:
+                    return f"{flag} 不得越出项目根：{path_value}"
+            return None
+
+        store = getattr(args, "tasklist_store", ".gnhf/tasklists")
+        if store:
+            error = _inside_root(store, "--tasklist-store", allow_external_absolute=False)
+            if error:
+                return error
+        lifecycle_mode = bool(getattr(args, "project_full_lifecycle", False))
+        for name in ("spec_doc", "standards_doc"):
+            value = getattr(args, name, None)
+            if value:
+                flag = f"--{name.replace('_', '-')}"
+                error = _inside_root(
+                    value,
+                    flag,
+                    allow_external_absolute=True,
+                )
+                if error:
+                    return error
+                doc_path = Path(value).expanduser()
+                if not doc_path.is_absolute():
+                    doc_path = root / doc_path
+                resolved_doc = doc_path.resolve()
+                if not resolved_doc.exists():
+                    if lifecycle_mode:
+                        # 生命周期把缺失/空文档作为审查输入缺口，由
+                        # ReviewService 生成 na_pending，最终退出 4；
+                        # 不能在通用预检中提前返回 2。
+                        continue
+                    return f"{flag} 指定文档不存在：{resolved_doc}"
+                if not resolved_doc.is_file():
+                    # 目录等类型错误始终是 CLI/路径预检错误，不交给 N/A。
+                    return f"{flag} 必须是普通文件：{resolved_doc}"
+    return None
+
+
+def validate_auto_stage_order(args) -> Optional[str]:
+    """校验 autonomous 阶段顺序；未知阶段按架构 §5.1 返回执行参数错误。"""
+    raw = getattr(args, "auto_stage_order", "plan,dev,verify,fix") or ""
+    valid = {"plan", "dev", "verify", "fix", "review"}
+    stages = [part.strip() for part in raw.split(",") if part.strip()]
+    unknown = [stage for stage in stages if stage not in valid]
+    if unknown or not stages:
+        return (
+            "--auto-stage-order 含未知/空阶段："
+            f"{unknown or raw!r}；合法值为 {', '.join(sorted(valid))}"
+        )
+    return None
 
 
 def _validate_drop_in_dir(value: str) -> str:
@@ -61,6 +195,28 @@ def _validate_drop_in_dir(value: str) -> str:
     if ".." in p.parts:
         raise argparse.ArgumentTypeError(f"--hot-reload-dir 不能包含 '..'：{value}")
     return value
+
+
+class _StoreExplicitAction(argparse.Action):
+    """同时记录选项是否显式出现，避免把默认值误判为用户输入。"""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, f"{self.dest}_explicit", True)
+
+
+class _AppendExplicitAction(argparse.Action):
+    """append 系列参数的显式出现标记。"""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        items = getattr(namespace, self.dest, None)
+        if items is None:
+            items = []
+        else:
+            items = list(items)
+        items.append(values)
+        setattr(namespace, self.dest, items)
+        setattr(namespace, f"{self.dest}_explicit", True)
 
 
 def parse_arguments():
@@ -128,6 +284,125 @@ def parse_arguments():
 
     parser.add_argument("--task-file", type=str, help="任务文件路径")
 
+    # Engineering Fusion §5.1：TaskList / 票据执行参数（显式声明，禁止静默忽略）
+    tasklist_source = parser.add_mutually_exclusive_group()
+    tasklist_source.add_argument(
+        "--tasklist-file",
+        type=str,
+        default=None,
+        help="导入既有 TaskList JSON（与 --tasklist-id 互斥；不修改源文件）",
+    )
+    tasklist_source.add_argument(
+        "--tasklist-id",
+        type=str,
+        default=None,
+        help="使用当前 store 中指定 ID 的 TaskList（与 --tasklist-file 互斥）",
+    )
+    parser.add_argument(
+        "--tasklist-store",
+        type=str,
+        default=".gnhf/tasklists",
+        help="TaskList 存储根目录（相对 project_root，禁止越出；默认 .gnhf/tasklists）",
+    )
+    parser.add_argument(
+        "--claim-lease-seconds",
+        type=_bounded_int(60, 86400),
+        default=1800,
+        help="票据租约秒数（60–86400；默认 1800，心跳自动续约）",
+    )
+    parser.add_argument(
+        "--task-max-attempts",
+        type=_bounded_int(1, 20),
+        default=3,
+        help="单个 TaskItem 领取/执行上限（1–20；默认 3）",
+    )
+    parser.add_argument(
+        "--max-fix-attempts",
+        type=_bounded_int(0, 5),
+        default=2,
+        help="同轮 verify 失败后的 fix/reverify 上限（0–5；默认 2，0=禁用）",
+    )
+    parser.add_argument(
+        "--max-review-rounds",
+        type=_bounded_int(1, 5),
+        default=2,
+        help="有代码变化时的最大复审轮数（1–5；默认 2）",
+    )
+    parser.add_argument(
+        "--review-base",
+        type=str,
+        default=None,
+        help="review 基线 commit-ish；默认使用 run 开始时的 base_sha，不得以 '-' 开头",
+    )
+    parser.add_argument(
+        "--prd-path",
+        type=str,
+        default=None,
+        help="生命周期 PRD 输入路径（相对 project_root；不存在时可由需求阶段生成）",
+    )
+    parser.add_argument(
+        "--architecture-path",
+        type=str,
+        default=None,
+        help="生命周期架构文档输入路径（相对 project_root；可由架构阶段生成）",
+    )
+    parser.add_argument(
+        "--ui-design-path",
+        type=str,
+        default=None,
+        help="生命周期 UI 设计文档输入路径（相对 project_root）",
+    )
+    parser.add_argument(
+        "--test-plan-path",
+        type=str,
+        default=None,
+        help="生命周期测试计划输入路径（相对 project_root；可由测试设计阶段生成）",
+    )
+    parser.add_argument(
+        "--spec-path",
+        type=str,
+        default=None,
+        help="生命周期 SPEC 规格路径（相对 project_root；同时进入 doc_paths['spec']）",
+    )
+    parser.add_argument(
+        "--test-command",
+        "--lifecycle-test-command",
+        dest="test_command",
+        type=str,
+        default=None,
+        help="生命周期/Ralph 测试命令；优先于 --auto-test-command，"
+        "--lifecycle-test-command 为等价别名。未提供时沿用 --auto-test-command",
+    )
+    parser.add_argument(
+        "--spec-doc",
+        type=str,
+        default=None,
+        help="Spec 审查输入文档（相对 project_root；也允许显式绝对只读路径）",
+    )
+    parser.add_argument(
+        "--standards-doc",
+        type=str,
+        default=None,
+        help="Standards 审查输入文档（默认 docs/spec/CONSTITUTION.md）",
+    )
+    parser.add_argument(
+        "--spec-na-reason",
+        type=str,
+        default=None,
+        help="用户显式批准 Spec 轴 N/A 的理由（不能由 Agent 输出代替）",
+    )
+    parser.add_argument(
+        "--standards-na-reason",
+        type=str,
+        default=None,
+        help="用户显式批准 Standards 轴 N/A 的理由；空字符串等同未批准",
+    )
+    parser.add_argument(
+        "--approve-no-tests",
+        type=str,
+        default=None,
+        help="用户对无测试/不可验证测试项目的显式 N/A 批准理由（默认不批准）",
+    )
     parser.add_argument("--output", type=str, default=None, help="输出文件路径（可选）")
 
     parser.add_argument("--verbose", action="store_true", help="启用详细输出模式")
@@ -143,7 +418,55 @@ def parse_arguments():
     parser.add_argument(
         "--project-full-lifecycle",
         action="store_true",
-        help="启用项目全生命周期模式（8 阶段标准工作流程：需求→架构→UI→测试→任务→开发→测试→发布）",
+        help="启用项目全生命周期八阶段模式（不实现嵌套 Ralph 循环；默认 no-commit）",
+    )
+    parser.add_argument(
+        "--lifecycle-max-iterations",
+        "--max-iterations",
+        dest="lifecycle_max_iterations",
+        type=_bounded_int(1, 10),
+        default=3,
+        help="八阶段 WorkflowLoopController 回退迭代上限（1–10；默认 3）；"
+        "--max-iterations 为兼容别名，不改变 --loop 的循环次数",
+    )
+    parser.add_argument(
+        "--lifecycle-resume",
+        "--resume-run-id",
+        dest="resume_run_id",
+        type=str,
+        default=None,
+        help="恢复指定 project-full-lifecycle run；从持久化阶段和任务游标继续，"
+        "不会激活 autonomous 或与其互斥",
+    )
+    parser.add_argument(
+        "--approval-file",
+        type=str,
+        default=None,
+        help="同 run 的命令/风险审批 JSON；路径相对 project_root，用于恢复等待中的命令",
+    )
+    parser.add_argument(
+        "--auto-review",
+        action="store_true",
+        default=False,
+        help="在 --auto-stage-order 显式加入 review 之外启用每轮 review（默认 false）",
+    )
+    parser.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        default=False,
+        help="显式允许在已有改动的工作区继续（须保存基线与路径所有权；默认 false）",
+    )
+    parser.add_argument(
+        "--allow-non-git",
+        action="store_true",
+        default=False,
+        help="显式允许无 Git 项目受限写入；禁用 checkout/clean/add/commit/rollback（默认 false）",
+    )
+    parser.add_argument(
+        "--auto-commit",
+        action="store_true",
+        default=False,
+        help="唯一正向本地提交开关（默认 no-commit；仍须通过所有权/暂存区/审计门禁，永不 push）",
     )
 
     # Phase 11 新增：/loop + /goal 集成
@@ -193,11 +516,12 @@ def parse_arguments():
         "--goal-parent",
         type=str,
         default=None,
+        action=_StoreExplicitAction,
         help="创建新 Goal 时指定 parent_goal_id（多 Goal 树）",
     )
     parser.add_argument(
         "--goal-depends",
-        action="append",
+        action=_AppendExplicitAction,
         default=[],
         help="为新 Goal 增加 depends_on 依赖（可多次传入，例如：--goal-depends g1 --goal-depends g2）",
     )
@@ -206,6 +530,7 @@ def parse_arguments():
         type=str,
         default="AND",
         choices=["AND", "OR", "MAJORITY"],
+        action=_StoreExplicitAction,
         help="子 Goal 聚合策略（AND=全部成功 / OR=任一成功 / MAJORITY=多数成功；默认 AND）",
     )
     parser.add_argument(
@@ -223,7 +548,8 @@ def parse_arguments():
         "--goal-max-resume-count",
         type=int,
         default=3,
-        help="覆盖单 Goal 续跑上限（默认 3）",
+        action=_StoreExplicitAction,
+        help="覆盖单 Goal 续跑上限（默认 3；显式传入时持久化到该 Goal）",
     )
     parser.add_argument(
         "--reuse-threshold",
@@ -450,7 +776,6 @@ def parse_arguments():
         default=20,
         help="autonomous 模式 trim 时保留最近 N 段（默认 20）",
     )
-
     # Loop Engineering 模式 flags
     parser.add_argument(
         "--loop-engineering",

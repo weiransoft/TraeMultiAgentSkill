@@ -13,11 +13,16 @@ Claude Code SubAgent 调用适配器
 """
 
 import os
+import queue
+import signal
 import sys
 import json
+import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
-from typing import Dict, Optional, Any
+from typing import Dict, List, Optional, Any, Tuple
 from datetime import datetime
 
 
@@ -29,7 +34,14 @@ class ClaudeCodeSubAgentAdapter:
     - 在 Claude Code 中使用 claude subagent 命令
     - 在 Trae IDE 中使用原有机制
     """
-    
+
+    # 单次 Claude CLI 调用的硬超时；测试可 patch 为更短值。
+    CLAUDE_TIMEOUT_SECONDS = 300.0
+    # leader 退出后等待继承管道的后代排空输出的时间；超时将清理进程组。
+    CLAUDE_OUTPUT_DRAIN_SECONDS = 0.5
+    # 流式读取线程的单次等待上限，用于同时检查总超时和鉴权中止。
+    _STREAM_POLL_SECONDS = 0.2
+
     def __init__(self, skill_root: str = None):
         """
         初始化适配器
@@ -95,44 +107,323 @@ class ClaudeCodeSubAgentAdapter:
         try:
             # 构建 subagent 提示词
             agent_prompt = self._build_agent_prompt(agent_type, task, context)
-            
-            # 使用 claude 命令调用 subagent
-            # 注意：这里使用 subprocess 调用 claude 命令
-            # 在实际 Claude Code 环境中，应该使用内置的 subagent API
-            
-            # 方案 1: 使用 subprocess 调用 claude 命令（如果有）
-            claude_cmd = self._build_claude_command(agent_prompt)
-            if claude_cmd:
-                result = subprocess.run(
-                    claude_cmd,
-                    shell=True,
-                    capture_output=True,
-                    text=True,
-                    timeout=300  # 5 分钟超时
+
+            # 方案 1: 使用 argv + stdin 调用 claude，绝不能把 objective、
+            # PRD 或失败输出拼进 shell 字符串。历史实现使用双引号 echo，
+            # prompt 中的 $()/反引号会被宿主 shell 执行，属于真实注入面。
+            claude_argv = self._build_claude_command(agent_prompt)
+            if claude_argv:
+                return self._run_claude_stream(
+                    claude_argv,
+                    agent_prompt,
+                    timeout_seconds=float(self.CLAUDE_TIMEOUT_SECONDS),
                 )
-                
-                return {
-                    'success': result.returncode == 0,
-                    'output': result.stdout,
-                    'error': result.stderr,
-                    'platform': 'claude_code_subprocess'
-                }
-            
+
             # 方案 2: 无可用 subagent 命令时返回错误（v2.8.1 诚实化：不再模拟）
             return self._fallback_no_subagent(agent_type, task, context)
-            
-        except subprocess.TimeoutExpired:
-            return {
-                'success': False,
-                'error': 'Subagent 调用超时（超过 5 分钟）',
-                'platform': 'claude_code'
-            }
+
         except Exception as e:
             return {
                 'success': False,
-                'error': f'Subagent 调用失败：{str(e)}',
-                'platform': 'claude_code'
+                'output': '',
+                'error': f'Subagent 调用失败：{type(e).__name__}: {str(e)}',
+                'request_id': '',
+                'timed_out': False,
+                'platform': 'claude_code',
             }
+
+    def _run_claude_stream(
+        self,
+        argv: List[str],
+        prompt: str,
+        *,
+        timeout_seconds: float,
+    ) -> Dict[str, Any]:
+        """启动 Claude CLI 并逐行处理 stream-json 事件。
+
+        采用独立进程组和 stdout/stderr 读取线程，避免 ``communicate`` 在
+        CLI 持续重试时无法响应鉴权中止，也避免超时后遗留 Node 子进程。
+        成功只由退出码、``result.is_error`` 和最终文本共同决定；API 的
+        401/403 ``api_retry`` 会立即终止，不再等待指数退避链。
+        """
+        started_clock = time.monotonic()
+        # POSIX 下新建进程组，后续可向整组发送信号；Windows 没有
+        # start_new_session，但 CREATE_NEW_PROCESS_GROUP 可提供等价边界。
+        popen_kwargs: Dict[str, Any] = {}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kwargs["start_new_session"] = True
+        process = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+            bufsize=1,
+            **popen_kwargs,
+        )
+        event_queue: "queue.Queue[Tuple[str, str]]" = queue.Queue()
+
+        def _write_prompt() -> None:
+            """在独立线程写入完整提示词，防止大输入写阻塞绕过超时。"""
+            try:
+                assert process.stdin is not None
+                process.stdin.write(prompt)
+                process.stdin.flush()
+                process.stdin.close()
+            except (BrokenPipeError, OSError, ValueError, AssertionError):
+                # CLI 提前退出或主线程关闭 stdin 均可能导致写入失败；
+                # 真实退出码和 stderr 会在主流程中作为失败证据返回。
+                pass
+
+        stdin_thread = threading.Thread(target=_write_prompt, daemon=True)
+        stdin_thread.start()
+
+        def _read_lines(stream: Any, channel: str) -> None:
+            """阻塞读取一个输出流并把行投入队列；EOF 发送结束标记。"""
+            try:
+                for line in iter(stream.readline, ""):
+                    event_queue.put((channel, line))
+            except Exception as exc:  # 读取异常必须回到主调用方，不能静默丢失
+                event_queue.put((channel + "_error", "%s" % exc))
+            finally:
+                event_queue.put((channel + "_eof", ""))
+
+        stdout_thread = threading.Thread(
+            target=_read_lines, args=(process.stdout, "stdout"), daemon=True
+        )
+        stderr_thread = threading.Thread(
+            target=_read_lines, args=(process.stderr, "stderr"), daemon=True
+        )
+        stdout_thread.start()
+        stderr_thread.start()
+
+        stdout_lines: List[str] = []
+        stderr_lines: List[str] = []
+        result_text = ""
+        session_id = ""
+        result_is_error = False
+        auth_error = ""
+        protocol_error = ""
+        eof_channels = set()
+        timed_out = False
+        # drain_deadline 只在 leader 已退出但管道尚未 EOF 时启用，防止
+        # 后台辅助进程继承 stdout/stderr 让调用永久等待。
+        drain_deadline: Optional[float] = None
+        deadline = started_clock + max(0.1, timeout_seconds)
+
+        try:
+            while True:
+                # 先处理已到达事件，再检查截止时间，确保同批的 401 不会
+                # 被误报为超时，也不会因队列等待延迟中止。
+                try:
+                    channel, line = event_queue.get(
+                        timeout=self._STREAM_POLL_SECONDS
+                    )
+                except queue.Empty:
+                    channel = ""
+
+                if channel == "stdout":
+                    stdout_lines.append(line)
+                    parsed = self._parse_stream_event(line)
+                    if parsed is not None:
+                        event_type = str(parsed.get("type") or "")
+                        subtype = str(parsed.get("subtype") or "")
+                        if event_type == "result":
+                            result_text = self._extract_result_text(parsed)
+                            result_is_error = bool(parsed.get("is_error"))
+                            session_id = str(parsed.get("session_id") or session_id)
+                        elif event_type == "system" and subtype == "init":
+                            session_id = str(parsed.get("session_id") or session_id)
+                        if event_type == "system" and subtype == "api_retry":
+                            status = parsed.get("error_status")
+                            if status in (401, 403):
+                                auth_error = (
+                                    "Claude CLI 鉴权失败（HTTP %s，%s）；"
+                                    "请检查有效登录态或 Provider 凭据，"
+                                    "已停止重试"
+                                    % (status, parsed.get("error") or "authentication_failed")
+                                )
+                                self._terminate_claude_process(process)
+                                break
+                elif channel == "stderr":
+                    stderr_lines.append(line)
+                elif channel in ("stdout_error", "stderr_error"):
+                    protocol_error = "%s 读取失败：%s" % (channel, line.strip())
+                elif channel in ("stdout_eof", "stderr_eof"):
+                    eof_channels.add(channel)
+
+                if auth_error:
+                    break
+                leader_exited = process.poll() is not None
+                if leader_exited and len(eof_channels) == 2:
+                    break
+                now = time.monotonic()
+                if leader_exited and drain_deadline is None:
+                    drain_deadline = now + self.CLAUDE_OUTPUT_DRAIN_SECONDS
+                if now >= deadline or (
+                    drain_deadline is not None and now >= drain_deadline
+                ):
+                    # 主超时与排空超时都以真实时间为准。即使 leader 已退出，
+                    # 也向进程组发信号，清理继承管道的后代辅助进程。
+                    timed_out = now >= deadline
+                    self._terminate_claude_process(process, force=True)
+                    break
+        finally:
+            # 无论正常结束、鉴权中止还是异常，都确保同组后代不会残留。
+            # 对已退出的 leader 调用 killpg 仍可命中同组其他进程。
+            self._terminate_claude_process(process, force=True)
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self._terminate_claude_process(process, force=True)
+                process.wait(timeout=3)
+            # 进程组退出后管道读端关闭，阻塞中的 stdin 写入会收到 EPIPE。
+            # 不能由另一线程直接 close 同一个 TextIOWrapper：close 会
+            # flush 剩余缓冲，可能再次阻塞主调用。join 仅作有限等待，写
+            # 线程为 daemon；读线程同理，避免在后代未死时同步关流等待。
+            stdin_thread.join(timeout=1)
+            stdout_thread.join(timeout=1)
+            stderr_thread.join(timeout=1)
+            if not stdin_thread.is_alive() and process.stdin is not None:
+                try:
+                    process.stdin.close()
+                except (OSError, ValueError):
+                    pass
+            for stream in (process.stdout, process.stderr):
+                if (
+                    not stdout_thread.is_alive()
+                    and not stderr_thread.is_alive()
+                    and stream is not None
+                    and not stream.closed
+                ):
+                    try:
+                        stream.close()
+                    except (OSError, ValueError):
+                        pass
+
+        returncode = process.returncode
+        stderr_text = "".join(stderr_lines).strip()
+        raw_stdout = "".join(stdout_lines)
+        duration = round(time.monotonic() - started_clock, 3)
+        base: Dict[str, Any] = {
+            "output": result_text,
+            "request_id": session_id,
+            "duration_sec": duration,
+            "platform": "claude_code_subprocess",
+            "returncode": returncode,
+        }
+        if timed_out:
+            if result_text.strip() and returncode == 0:
+                # leader 已给出合法最终结果，仅后代未关闭管道；清理后代后
+                # 仍采用该结果，避免把“结果已完成”误报为模型调用超时。
+                base.update({"success": True, "timed_out": False, "error": stderr_text})
+                return base
+            base.update({
+                "success": False,
+                "timed_out": True,
+                "error": "Subagent 调用超时（超过 %.1f 秒）" % timeout_seconds,
+            })
+            return base
+        if auth_error:
+            base.update({
+                "success": False,
+                "timed_out": False,
+                "error": auth_error,
+            })
+            return base
+        if protocol_error:
+            base.update({
+                "success": False,
+                "timed_out": False,
+                "error": protocol_error,
+            })
+            return base
+        if returncode != 0 or result_is_error:
+            detail = stderr_text or result_text or raw_stdout.strip()
+            base.update({
+                "success": False,
+                "timed_out": False,
+                "error": "Claude CLI 退出码 %s%s"
+                % (returncode, ("；" + detail[-4000:]) if detail else ""),
+            })
+            return base
+        if not result_text.strip():
+            base.update({
+                "success": False,
+                "timed_out": False,
+                "error": "Claude CLI 未返回可解析的最终 result 文本",
+            })
+            return base
+        base.update({"success": True, "timed_out": False, "error": stderr_text})
+        return base
+
+    @staticmethod
+    def _parse_stream_event(line: str) -> Optional[Dict[str, Any]]:
+        """解析单行 stream-json；非 JSON 诊断行返回 None 而非抛出异常。"""
+        text = str(line or "").strip()
+        if not text.startswith("{"):
+            return None
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    @classmethod
+    def _extract_result_text(cls, event: Dict[str, Any]) -> str:
+        """从 result 事件提取最终文本，兼容 result 字段和 content 块。"""
+        value = event.get("result")
+        if isinstance(value, str):
+            return value
+        if isinstance(value, list):
+            parts: List[str] = []
+            for item in value:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    parts.append(str(item.get("text") or ""))
+                elif isinstance(item, str):
+                    parts.append(item)
+            return "".join(parts)
+        message = event.get("message")
+        if isinstance(message, dict):
+            content = message.get("content")
+            if isinstance(content, list):
+                return "".join(
+                    str(item.get("text") or "")
+                    for item in content
+                    if isinstance(item, dict) and item.get("type") == "text"
+                )
+        return ""
+
+    @staticmethod
+    def _terminate_claude_process(process: subprocess.Popen, *, force: bool = False) -> None:
+        """终止 CLI 及其后代，避免 Node/MCP 辅助进程继承管道后残留。
+
+        POSIX 使用独立进程组和 ``killpg``；Windows 的直接 ``terminate``
+        不会递归结束子进程，因此使用系统自带 ``taskkill /T`` 结束整棵树。
+        PID 来自已启动的 Popen，且 argv 形式执行、不经过 shell。
+        """
+        if process.poll() is not None and not force:
+            return
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                    shell=False,
+                    capture_output=True,
+                    timeout=3,
+                    check=False,
+                )
+            else:
+                sig = signal.SIGKILL if force else signal.SIGTERM
+                os.killpg(process.pid, sig)
+        except (ProcessLookupError, PermissionError, OSError, subprocess.TimeoutExpired):
+            # 进程可能刚好退出；后续 wait/returncode 会给出真实状态。
+            pass
     
     def _invoke_via_host_llm(self, agent_type: str, task: str,
                             context: Optional[Dict] = None) -> Dict[str, Any]:
@@ -344,31 +635,30 @@ class ClaudeCodeSubAgentAdapter:
         
         return role_prompts.get(agent_type, f'你是一位{agent_type}专家，请完成以下任务。')
     
-    def _build_claude_command(self, prompt: str) -> Optional[str]:
+    def _build_claude_command(self, prompt: str) -> Optional[List[str]]:
+        """返回 Claude CLI 的安全 argv；prompt 通过 stdin 单独传入。
+
+        ``prompt`` 参数保留用于兼容旧调用方，但不得进入 argv 或 shell。
+        使用 ``shutil.which`` 而不是启动 ``which`` 子进程，避免 PATH 中
+        的异常内容影响命令解析。
         """
-        构建 claude 命令
-        
-        Args:
-            prompt: 提示词
-            
-        Returns:
-            Optional[str]: 命令字符串，如果不可用返回 None
-        """
-        # 检查 claude 命令是否可用
+        del prompt  # 提示词由 _invoke_via_claude_code 的 input 传入。
         try:
-            result = subprocess.run(
-                ['which', 'claude'],
-                capture_output=True,
-                text=True
-            )
-            if result.returncode == 0:
-                # claude 命令可用，构建命令
-                # 使用 echo 传递提示词给 claude
-                escaped_prompt = prompt.replace('"', '\\"').replace('\n', '\\n')
-                return f'echo "{escaped_prompt}" | claude'
-        except Exception:
+            executable = shutil.which("claude")
+            if executable:
+                # 无 TTY 的子进程不能进入交互界面；stream-json 让调用方
+                # 能识别 API 鉴权重试并提取最终 Assistant 文本。禁用会话
+                # 持久化，避免一次性子代理在用户项目中积累可恢复会话。
+                return [
+                    executable,
+                    "-p",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                    "--no-session-persistence",
+                ]
+        except (OSError, ValueError):
             pass
-        
         return None
     
     def _fallback_no_subagent(self, agent_type: str, task: str,

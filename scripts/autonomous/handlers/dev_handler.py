@@ -96,10 +96,7 @@ class DevHandler(StageHandler):
         # 2. 构造任务描述
         task = iter_ctx.current_plan or f"完成 Objective: {iter_ctx.run_id}"
 
-        # 3. 【修复】直接调用 _dispatch_via_claude_code（绕过递归）
-        #    延迟导入避免循环依赖
-        from dispatch.legacy import _dispatch_via_claude_code
-
+        # 3. 通过 legacy 详细结果 API 调用，绕过 autonomous plugin 递归。
         # 4. 构造 context（Ponytail 决策梯注入点）
         #    context 会被 _build_agent_prompt 用 json.dumps 拼到 prompt 末尾
         ponytail_prompt = ""
@@ -109,9 +106,11 @@ class DevHandler(StageHandler):
                 mode=self._ponytail_mode,
             )
 
+        task_id = iter_ctx.task_id or iter_ctx.run_id
         context = {
-            "task_id": iter_ctx.run_id,
-            "project_root": str(self._project_root),
+            "run_id": iter_ctx.run_id,
+            "task_id": task_id,
+            "project_root": str(iter_ctx.project_root),
             "timestamp": datetime.now().isoformat(),
             "iter_index": iter_ctx.iter_index,
             "karpathy_principles": {
@@ -126,39 +125,117 @@ class DevHandler(StageHandler):
             "auto_skills": skills_payload,
         }
 
-        # 5. 调用 _dispatch_via_claude_code（真正的 prompt 注入点）
-        #    agent_type 固定为 solo_coder（dev 阶段由开发者执行）
-        success = _dispatch_via_claude_code(
+        # 5. 调用详细结果 API；旧 bool API 仍由 legacy 保留给其他调用方。
+        import dispatch.legacy as legacy_dispatch
+
+        _invoke_claude_code_detailed = legacy_dispatch._invoke_claude_code_detailed
+
+        extra_context = {
+            "run_id": iter_ctx.run_id,
+            "task_id": task_id,
+            "attempt_id": iter_ctx.attempt_id,
+            "tasklist_id": iter_ctx.tasklist_id,
+            "ticket_id": task_id if iter_ctx.tasklist_id else "",
+            "execution_id": "" if iter_ctx.tasklist_id else task_id,
+            "is_ticket_id": bool(iter_ctx.tasklist_id),
+            "iter_index": iter_ctx.iter_index,
+            "project_root": str(iter_ctx.project_root),
+            "objective": iter_ctx.objective,
+            "plan": iter_ctx.current_plan,
+            "requirement_ids": list(getattr(iter_ctx, "requirement_ids", []) or []),
+            "acceptance_criteria": list(getattr(iter_ctx, "acceptance_criteria", []) or []),
+            "spec_refs": list(getattr(iter_ctx, "spec_refs", []) or []),
+            "previous_evidence_ids": list(getattr(iter_ctx, "previous_evidence_ids", []) or []),
+            "allowed_paths": list(iter_ctx.allowed_paths or []),
+            "protected_paths": list(iter_ctx.protected_paths or []),
+            "base_sha": iter_ctx.base_sha,
+            "ticket_contract": {
+                "task_id": task_id,
+                "requirement_ids": list(getattr(iter_ctx, "requirement_ids", []) or []),
+                "acceptance_criteria": list(getattr(iter_ctx, "acceptance_criteria", []) or []),
+                "spec_refs": list(getattr(iter_ctx, "spec_refs", []) or []),
+            },
+            "no_commit": True,
+            "no_push": True,
+            "commit_policy": "only controller may commit explicit owned paths",
+        }
+        result = _invoke_claude_code_detailed(
             agent_type="solo_coder",
             task=task,
-            task_id=iter_ctx.run_id,
-            project_root=str(self._project_root),
+            task_id=task_id,
+            project_root=str(iter_ctx.project_root),
             progress={},
+            ponytail_prompt=ponytail_prompt,
+            extra_context=extra_context,
         )
-
-        # 6. 把结果写入 iter_ctx（供后续阶段使用）
-        #    _dispatch_via_claude_code 返回 bool，无 output/tokens
-        #    保留 agent_output 接口供 verify 阶段使用
-        iter_ctx.agent_output = ""  # 实际 output 由 _dispatch_via_claude_code 内部 log
-        iter_ctx.token_used = 0
+        output = str(result.get("output", "") or "")
+        success = bool(result.get("success"))
+        error = str(result.get("error", "") or "")
+        lease_checker = getattr(iter_ctx, "lease_checker", None)
+        tasklist_id = getattr(iter_ctx, "tasklist_id", "")
+        if success and isinstance(tasklist_id, str) and tasklist_id and callable(lease_checker):
+            lease_error = lease_checker()
+            if lease_error:
+                success = False
+                error = f"lease_lost after agent call: {lease_error}"
+        iter_ctx.agent_output = output
+        iter_ctx.token_used = int(result.get("tokens", 0) or 0)
+        evidence_record = self._record_agent_evidence(iter_ctx, result, task)
 
         if success:
             return StageResult(
                 kind="success",
-                summary="dev 执行成功（_dispatch_via_claude_code）",
+                summary="dev 执行成功（_invoke_claude_code_detailed）",
                 artifacts={
-                    "output": "",
-                    "tokens": 0,
+                    "output": output,
+                    "agent_dispatch_executed": True,
+                    "error": error,
+                    "tokens": iter_ctx.token_used,
                     "skills_used": [s["name"] for s in skills_payload],
                     "ponytail_injected": bool(ponytail_prompt),
+                    "evidence_ids": [evidence_record.evidence_id] if evidence_record else [],
+                    "adapter_result": {
+                        key: value for key, value in result.items()
+                        if key in ("request_id", "timed_out", "status", "platform")
+                    },
                 },
             )
-        # 失败时返回 retriable（允许下一轮重试）
-        # v2.8.4：summary 包含 dispatch_failed 关键词，供 loop_controller 熔断判断
+        timed_out = bool(result.get("timed_out"))
         return StageResult(
             kind="retriable",
-            summary="dev 执行失败（dispatch_failed: _dispatch_via_claude_code 返回 False）",
-            error="_dispatch_via_claude_code failed",
+            summary=(
+                "dev 执行失败（dispatch_failed: "
+                + ("host_llm_timeout" if timed_out else error or "adapter success=False")
+                + "）"
+            ),
+            error=error or "_invoke_claude_code_detailed failed",
+            artifacts={
+                "output": output,
+                "tokens": iter_ctx.token_used,
+                "timed_out": timed_out,
+                "evidence_ids": [evidence_record.evidence_id] if evidence_record else [],
+            },
+        )
+
+    @staticmethod
+    def _record_agent_evidence(iter_ctx, result, task: str):
+        """把真实 Agent 输出写入统一 Evidence；存储故障不得伪造成功证据。"""
+        store = getattr(iter_ctx, "evidence_store", None)
+        if store is None:
+            return None
+        from engineering.contracts import AgentCallResult
+
+        call_result = AgentCallResult.from_adapter(result)
+        return store.append_agent_result(
+            call_result,
+            stage="dev",
+            kind="agent-dev",
+            task_id=iter_ctx.task_id,
+            attempt_id=iter_ctx.attempt_id,
+            iter_index=iter_ctx.iter_index,
+            tasklist_id=iter_ctx.tasklist_id,
+            summary=task[:300],
+            metadata={"plan": iter_ctx.current_plan[:4000]},
         )
 
 

@@ -56,7 +56,14 @@ class AutonomousConfig:
     security_analyzer: str = "builtin"
     git_author_name: str = "Ralph Autonomous Agent"
     git_author_email: str = "ralph@trae-multi-agent.local"
-    auto_commit: bool = True
+    # 安全默认：缺省/未显式配置时绝不提交；只有 YAML 明确写 true 才开启。
+    auto_commit: bool = False
+    allow_dirty: bool = False
+    allow_non_git: bool = False
+    max_fix_attempts: int = 2
+    approve_no_tests: str = ""
+    allowed_paths: List[str] = field(default_factory=list)
+    approval_file: str = ""
     sleep_guard_enabled: bool = True
     run_dir: str = ".gnhf/runs"
     max_size_kb: int = 1024
@@ -441,6 +448,12 @@ def _apply_config(merged: Dict[str, Any]) -> AutonomousConfig:
         "git_author_name": str,
         "git_author_email": str,
         "auto_commit": bool,
+        "allow_dirty": bool,
+        "allow_non_git": bool,
+        "max_fix_attempts": int,
+        "approve_no_tests": str,
+        "allowed_paths": list,
+        "approval_file": str,
         "sleep_guard_enabled": bool,
         "run_dir": str,
         "max_size_kb": int,

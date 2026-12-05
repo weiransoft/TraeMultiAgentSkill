@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 
 from autonomous.notes_memory import NotesMemory
+from autonomous.smart_confirmation import SmartConfirmation
 from autonomous.run_state import RunState
 from feedback_control_loop import FeedbackControlLoop
 from loop_engineering.discovery_probe import DiscoveryProbe
@@ -42,10 +43,11 @@ def _make_config(tmpdir: Path) -> LoopEngineeringConfig:
         human_checkpoint_every=0,
         sampling_read_ratio=0.0,
         project_root=tmpdir,
-        test_command="python3 -c \"print('coding-e2e-pass')\"",
+        test_command="python3 -m unittest discover -s tests",
         test_timeout_sec=10.0,
         auto_commit=False,
         security_analyzer="builtin",
+        extra={"command_authorizer": SmartConfirmation()},
     )
 
 
@@ -85,6 +87,13 @@ class TestLoopEngineeringE2ECoding(unittest.TestCase):
 
     def setUp(self):
         self.tmpdir = Path(tempfile.mkdtemp())
+        tests_dir = self.tmpdir / "tests"
+        tests_dir.mkdir()
+        (tests_dir / "test_coding_e2e_fixture.py").write_text(
+            "import unittest\n\nclass CodingE2EFixureTest(unittest.TestCase):\n"
+            "    def test_ok(self):\n        self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
 
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)

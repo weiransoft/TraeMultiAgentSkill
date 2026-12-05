@@ -16,6 +16,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from autonomous.smart_confirmation import SmartConfirmation, command_fingerprint
 from loop_engineering.handoff_adapter import HandoffAdapter
 from loop_engineering.models import (
     DiscoveryResult,
@@ -31,6 +32,16 @@ class TestHandoffAdapter(unittest.TestCase):
     def setUp(self):
         """每个测试前创建真实临时项目目录。"""
         self.tmpdir = Path(tempfile.mkdtemp())
+        tests_dir = self.tmpdir / "tests"
+        tests_dir.mkdir()
+        (tests_dir / "test_handoff_fixture.py").write_text(
+            "import unittest\n\n"
+            "class HandoffFixtureTest(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        print('handoff-test')\n"
+            "        self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
 
     def tearDown(self):
         """每个测试后清理临时目录。"""
@@ -42,13 +53,44 @@ class TestHandoffAdapter(unittest.TestCase):
             "loop_type": LoopType.CODING,
             "evaluator_mode": EvaluatorMode.STRICT,
             "project_root": self.tmpdir,
-            "test_command": "python3 -c \"print('ok')\"",
+            "test_command": "python3 -m unittest discover -s tests",
             "test_timeout_sec": 10.0,
             "auto_commit": False,
             "security_analyzer": "builtin",
         }
         defaults.update(overrides)
-        return LoopEngineeringConfig(**defaults)
+        config = LoopEngineeringConfig(**defaults)
+        config.extra.setdefault("run_id", "run-handoff-test")
+        config.extra.setdefault("task_id", "task-handoff-test")
+        config.extra.setdefault(
+            "commit_status", "requested" if config.auto_commit else "not_requested"
+        )
+        return config
+
+    def _approve(self, config, command):
+        """为非标准测试探针生成仅绑定当前命令/run/task/cwd 的显式审批。"""
+        config.extra["command_approval"] = {
+            "decision": "approved",
+            "approved_by": "test-user",
+            "command_sha256": command_fingerprint(command),
+            "run_id": config.extra["run_id"],
+            "task_id": config.extra["task_id"],
+            "cwd": str(config.project_root.resolve()),
+        }
+
+    def _success_executor(self):
+        """返回始终成功的确定性 generator executor。"""
+        return lambda item: {
+            "success": True,
+            "output": "done",
+            "summary": "ok",
+            "skills_used": [],
+            "error": "",
+        }
+
+    def _items(self, adapter, config):
+        """创建一个 coding 工作项。"""
+        return adapter.create_work_items(self._make_discovery(), "coding")
 
     def _make_discovery(self, objective: str = "实现登录接口") -> DiscoveryResult:
         """构造一个简化的 DiscoveryResult。"""
@@ -128,11 +170,15 @@ class TestHandoffAdapter(unittest.TestCase):
                 "error": "",
             }
 
-        adapter = HandoffAdapter(config=config, executor=_executor)
+        adapter = HandoffAdapter(
+            config=config,
+            executor=_executor,
+            command_authorizer=SmartConfirmation(),
+        )
         items = adapter.create_work_items(self._make_discovery(), "coding")
         result = adapter.execute(items, config)
 
-        self.assertTrue(result["success"])
+        self.assertTrue(result["success"], result.get("error"))
         self.assertIn("executed solo-coder", result["output"])
         self.assertIn("test_result", result)
         self.assertIn("lint_result", result)
@@ -183,7 +229,7 @@ class TestHandoffAdapter(unittest.TestCase):
     def test_execute_runs_configured_test_command(self):
         """execute 会真实运行 config.test_command 并记录结果。"""
         config = self._make_config(
-            test_command="python3 -c \"print('handoff-test')\"",
+            test_command="python3 -m unittest discover -s tests",
         )
 
         def _executor(item):
@@ -195,13 +241,110 @@ class TestHandoffAdapter(unittest.TestCase):
                 "error": "",
             }
 
-        adapter = HandoffAdapter(config=config, executor=_executor)
+        adapter = HandoffAdapter(
+            config=config,
+            executor=_executor,
+            command_authorizer=SmartConfirmation(),
+        )
         items = adapter.create_work_items(self._make_discovery(), "coding")
         result = adapter.execute(items, config)
 
-        self.assertTrue(result["success"])
+        self.assertTrue(result["success"], result.get("error"))
         self.assertTrue(result["test_result"]["passed"])
-        self.assertIn("handoff-test", result["test_result"]["summary"])
+        self.assertIn("handoff-test", result["test_result"]["stdout"])
+
+    def test_missing_authorizer_fails_closed_before_test_subprocess(self):
+        """未注入授权器时测试不得执行，结果为 unverifiable 且整体失败。"""
+        marker = self.tmpdir / "unauthorized-ran.txt"
+        config = self._make_config(
+            test_command=f"python3 -c \"from pathlib import Path; Path({str(marker)!r}).write_text('ran')\"",
+            security_analyzer="builtin",
+        )
+        adapter = HandoffAdapter(config=config, executor=self._success_executor())
+        result = adapter.execute(self._items(adapter, config), config)
+        self.assertFalse(result["success"])
+        self.assertFalse(result["test_result"]["passed"])
+        self.assertEqual(result["test_result"]["status"], "unverifiable")
+        self.assertFalse(marker.exists())
+
+    def test_empty_test_command_is_not_passed(self):
+        """空测试命令是 unverifiable，不能再返回 rc=0/passed=True。"""
+        config = self._make_config(test_command="")
+        adapter = HandoffAdapter(
+            config=config,
+            executor=self._success_executor(),
+            command_authorizer=SmartConfirmation(),
+        )
+        result = adapter.execute(self._items(adapter, config), config)
+        self.assertFalse(result["test_result"]["passed"])
+        self.assertEqual(result["test_result"]["status"], "unverifiable")
+        self.assertFalse(result["success"])
+
+    def test_zero_tests_or_unparseable_output_cannot_pass_even_rc_zero(self):
+        """rc=0 但 0 测试或无法解析计数时不得 passed。"""
+        commands = [
+            "python3 -c \"print('0 tests')\"",
+            "python3 -c \"print('echo ok')\"",
+        ]
+        for command in commands:
+            with self.subTest(command=command):
+                config = self._make_config(test_command=command)
+                self._approve(config, command)
+                adapter = HandoffAdapter(
+                    config=config,
+                    executor=self._success_executor(),
+                    command_authorizer=SmartConfirmation(),
+                )
+                result = adapter.execute(self._items(adapter, config), config)
+                self.assertFalse(result["test_result"]["passed"])
+                self.assertEqual(result["test_result"]["status"], "unverifiable")
+                self.assertFalse(result["success"])
+
+    def test_shell_concat_is_asked_and_not_executed(self):
+        """测试命令中的 shell 串联在真实执行前被 ASK 阻断。"""
+        marker = self.tmpdir / "shell-concat-ran.txt"
+        command = (
+            "python3 -c \"print('1 passed')\" && python3 -c \""
+            f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')\""
+        )
+        config = self._make_config(test_command=command)
+        adapter = HandoffAdapter(
+            config=config,
+            executor=self._success_executor(),
+            command_authorizer=SmartConfirmation(),
+        )
+        result = adapter.execute(self._items(adapter, config), config)
+        self.assertFalse(result["test_result"]["passed"])
+        self.assertEqual(result["test_result"]["status"], "approval_required")
+        self.assertFalse(marker.exists())
+
+    def test_missing_lint_and_security_tools_are_unverifiable(self):
+        """指定 lint/security 工具缺失时不能标记为 pass/info 成功。"""
+        config = self._make_config(security_analyzer="bandit")
+        config.extra["lint_command"] = "definitely-not-installed-lint-tool check ."
+        adapter = HandoffAdapter(
+            config=config,
+            executor=self._success_executor(),
+            command_authorizer=SmartConfirmation(),
+        )
+        result = adapter.execute(self._items(adapter, config), config)
+        self.assertFalse(result["lint_result"]["passed"])
+        self.assertEqual(result["lint_result"]["status"], "unverifiable")
+        self.assertFalse(result["security_result"]["verified"])
+        self.assertEqual(result["security_result"]["status"], "unverifiable")
+
+    def test_auto_commit_never_fakes_committed_count(self):
+        """即使 auto_commit=True 且所有检查成功，没有真实提交 API 也只能为 0。"""
+        config = self._make_config(auto_commit=True)
+        adapter = HandoffAdapter(
+            config=config,
+            executor=self._success_executor(),
+            command_authorizer=SmartConfirmation(),
+        )
+        result = adapter.execute(self._items(adapter, config), config)
+        self.assertEqual(result["committed_count"], 0)
+        self.assertEqual(result["commit_status"], "not_attempted_no_commit_api")
+        self.assertEqual(config.extra.get("commit_status"), "requested")
 
 
 if __name__ == "__main__":

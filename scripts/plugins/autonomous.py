@@ -64,6 +64,7 @@ class RalphAutonomousPlugin(GoalCommandPlugin):
             "multi-goal",
             "loop",
             "loop-engineering",
+            "project-full-lifecycle",
         }
 
     @property
@@ -108,18 +109,48 @@ class RalphAutonomousPlugin(GoalCommandPlugin):
         """
         # 1. dry_run 短路
         if getattr(ctx, "dry_run", False):
+            ctx.extra["exit_code"] = 0
             ctx.log("🔄 autonomous 模式：dry_run 短路", "WARNING")
             return True
-        # 2. 解析配置
-        config = self._build_loop_config(args)
+        # 2. 解析 YAML + CLI 配置；缺省 auto_commit 必须保持 False。
+        try:
+            config = self._build_loop_config(args, project_root=ctx.project_root)
+        except Exception as exc:
+            ctx.extra["exit_code"] = 2
+            ctx.log(f"❌ autonomous 配置无效: {exc}", "ERROR")
+            return False
         # 3. 初始化 / 加载 RunState
         run_state, run_dir = self._init_or_load_run_state(args, ctx, config)
         if run_state is None:
+            ctx.extra["exit_code"] = 2
             return False
-        # 4. 构造 8 个组件
-        components = self._build_components(args, ctx, run_state, run_dir, config)
+        if run_state.state.run_id != run_dir.name:
+            ctx.extra["exit_code"] = 2
+            ctx.log("❌ state.json run_id 与目录/请求不一致，停止 resume", "ERROR")
+            return False
+        ctx.extra["run_id"] = run_state.state.run_id
+        # 4. 构造组件与统一 EvidenceStore
+        try:
+            components = self._build_components(args, ctx, run_state, run_dir, config)
+        except Exception as exc:
+            ctx.extra["exit_code"] = 1
+            ctx.log(f"❌ autonomous 组件初始化失败: {type(exc).__name__}: {exc}", "ERROR")
+            return False
         if components is None:
+            ctx.extra["exit_code"] = 1
             return False
+        if config.tasklist_id and run_state.state.tasklist_id not in ("", config.tasklist_id):
+            ctx.extra["exit_code"] = 2
+            ctx.log(
+                f"❌ resume 请求切换 tasklist：state={run_state.state.tasklist_id} "
+                f"requested={config.tasklist_id}；拒绝混用票据",
+                "ERROR",
+            )
+            return False
+        if config.tasklist_id:
+            run_state.state.tasklist_id = config.tasklist_id
+            if run_state.state_path.exists():
+                run_state.persist()
         # 5. 构造 4 阶段 handler
         stage_handlers = self._build_stage_handlers(components, config=config)
         # 6. 构造 RalphLoopController
@@ -138,6 +169,8 @@ class RalphAutonomousPlugin(GoalCommandPlugin):
             objective=run_state.state.objective,
             log=ctx.log,
             sleep_guard=components["sleep_guard"],
+            evidence_store=components["evidence_store"],
+            tasklist_manager=components.get("tasklist_manager"),
         )
         # 7. 启动 SleepGuard + 跑主循环
         sleep_guard = components["sleep_guard"]
@@ -149,12 +182,23 @@ class RalphAutonomousPlugin(GoalCommandPlugin):
                 f"objective={run_state.state.objective[:80]}",
                 "INFO",
             )
-            exit_code = loop.run()
-            return exit_code == 0
+            exit_code = int(loop.run())
+            if exit_code not in (0, 1, 2, 3, 4):
+                ctx.log(f"[RalphPlugin] 控制器返回未知退出码 {exit_code}，映射为 1", "ERROR")
+                exit_code = 1
+            run_state.state.exit_code = exit_code
+            run_state.persist()
+            ctx.extra["exit_code"] = exit_code
+            return exit_code in (0, 3)
         except Exception as e:
             ctx.log(f"[RalphPlugin] 未捕获异常: {type(e).__name__}: {e}", "ERROR")
+            ctx.extra["exit_code"] = 1
             try:
-                run_state.mark_aborted(f"plugin 未捕获异常: {e}")
+                run_state.mark_failed(
+                    f"plugin 未捕获异常: {e}",
+                    error_code="plugin_exception",
+                    exit_code=1,
+                )
             except Exception:
                 pass
             return False
@@ -170,14 +214,45 @@ class RalphAutonomousPlugin(GoalCommandPlugin):
     # 内部辅助                                                            #
     # ------------------------------------------------------------------ #
 
-    def _build_loop_config(self, args: argparse.Namespace):
-        """从 CLI args 构造 LoopConfig。"""
+    def _build_loop_config(self, args: argparse.Namespace, project_root: Optional[Path] = None):
+        """合并 YAML 显式配置与 CLI 参数，构造 LoopConfig。
+
+        优先级：CLI 正向开关/显式值 > 项目/用户 YAML > 安全默认。旧配置中
+        的 ``auto_commit: true`` 只有明确出现在 YAML 才生效；配置对象的
+        默认值 True/False 本身不构成授权。``--auto-no-commit`` 最高优先。
+        """
+        from autonomous.config_loader import load_config
         from autonomous.loop_controller import LoopConfig, StageKind
 
+        root = Path(project_root or getattr(args, "project_root", None) or ".").resolve()
+        auto_cfg = load_config(root)
+
+        auto_commit = bool(getattr(auto_cfg, "auto_commit", False))
+        if getattr(args, "auto_commit", False):
+            auto_commit = True
+        if getattr(args, "auto_no_commit", False):
+            auto_commit = False
+
+        allow_dirty = bool(getattr(auto_cfg, "allow_dirty", False) or getattr(args, "allow_dirty", False))
+        allow_non_git = bool(
+            getattr(auto_cfg, "allow_non_git", False) or getattr(args, "allow_non_git", False)
+        )
+        max_fix_attempts = int(getattr(args, "max_fix_attempts", None)) if getattr(
+            args, "max_fix_attempts", None
+        ) is not None else int(getattr(auto_cfg, "max_fix_attempts", 2))
+        approve_no_tests = getattr(args, "approve_no_tests", None)
+        if approve_no_tests is None:
+            approve_no_tests = str(getattr(auto_cfg, "approve_no_tests", "") or "")
+        allowed_paths = list(getattr(args, "allowed_paths", None) or getattr(auto_cfg, "allowed_paths", []) or [])
+        approval_file = str(getattr(args, "approval_file", "") or getattr(auto_cfg, "approval_file", "") or "")
+
         # 解析 stage_order
-        stage_order_str = getattr(args, "auto_stage_order", "plan,dev,verify,fix")
+        stage_order_str = getattr(args, "auto_stage_order", None) or ",".join(auto_cfg.stage_order) or "plan,dev,verify,fix"
         stage_order_list = [s.strip() for s in stage_order_str.split(",") if s.strip()]
-        valid_stages = {StageKind.PLAN, StageKind.DEV, StageKind.VERIFY, StageKind.FIX}
+        valid_stages = {
+            StageKind.PLAN, StageKind.DEV, StageKind.VERIFY,
+            StageKind.FIX, StageKind.REVIEW,
+        }
         stage_order = []
         for s in stage_order_list:
             try:
@@ -188,29 +263,59 @@ class RalphAutonomousPlugin(GoalCommandPlugin):
         if not stage_order:
             # fallback 到默认
             stage_order = list(valid_stages)
+        def choice(cli_name: str, cfg_name: str, default):
+            value = getattr(args, cli_name, None)
+            if value is None:
+                return getattr(auto_cfg, cfg_name, default)
+            return value
+
         return LoopConfig(
-            max_iterations=int(getattr(args, "auto_max_iterations", 50)),
-            # auto_max_tokens 默认 0（与 LoopConfig 对齐，0=不限制）
-            max_tokens=int(getattr(args, "auto_max_tokens", 0)),
-            stop_when=str(getattr(args, "auto_stop_when", "")),
+            max_iterations=int(choice("auto_max_iterations", "max_iterations", 50)),
+            max_tokens=int(choice("auto_max_tokens", "max_tokens", 0)),
+            stop_when=str(choice("auto_stop_when", "stop_when", "") or ""),
             stage_order=stage_order,
-            backoff_base_sec=float(getattr(args, "auto_backoff_base", 1.0)),
-            backoff_max_sec=float(getattr(args, "auto_backoff_max", 60.0)),
-            consecutive_failure_abort=int(getattr(args, "auto_failure_abort", 3)),
+            backoff_base_sec=float(choice("auto_backoff_base", "backoff_base_sec", 1.0)),
+            backoff_max_sec=float(choice("auto_backoff_max", "backoff_max_sec", 60.0)),
+            consecutive_failure_abort=int(
+                choice("auto_failure_abort", "consecutive_failure_abort", 3)
+            ),
             git_author_name=str(
-                getattr(args, "auto_git_author_name", "Ralph Autonomous Agent")
+                choice("auto_git_author_name", "git_author_name", "Ralph Autonomous Agent")
             ),
             git_author_email=str(
-                getattr(args, "auto_git_author_email", "ralph@trae-multi-agent.local")
-            ),
-            test_command=str(
-                getattr(
-                    args,
-                    "auto_test_command",
-                    "python3 -m unittest discover -s tests -p 'test_*.py'",
+                choice(
+                    "auto_git_author_email",
+                    "git_author_email",
+                    "ralph@trae-multi-agent.local",
                 )
             ),
-            security_analyzer=str(getattr(args, "auto_security_analyzer", "builtin")),
+            test_command=str(choice(
+                "auto_test_command",
+                "test_command",
+                "python3 -m unittest discover -s tests -p 'test_*.py'",
+            ) or ""),
+            test_timeout_sec=float(getattr(auto_cfg, "test_timeout_sec", 600.0)),
+            security_analyzer=str(choice("auto_security_analyzer", "security_analyzer", "builtin")),
+            auto_commit=auto_commit,
+            allow_dirty=allow_dirty,
+            allow_non_git=allow_non_git,
+            max_fix_attempts=max(0, min(5, max_fix_attempts)),
+            approve_no_tests=str(approve_no_tests or ""),
+            approval_file=Path(approval_file).expanduser() if approval_file else None,
+            run_dir=root / str(choice("auto_run_dir", "run_dir", ".gnhf/runs")),
+            evidence_dir=(
+                root / str(choice("auto_run_dir", "run_dir", ".gnhf/runs")) / "_evidence"
+            ),
+            tasklist_id=str(getattr(args, "tasklist_id", None) or ""),
+            tasklist_store=root / str(getattr(args, "tasklist_store", ".gnhf/tasklists")),
+            tasklist_file=(
+                root / str(args.tasklist_file)
+                if getattr(args, "tasklist_file", None) else None
+            ),
+            task_max_attempts=int(getattr(args, "task_max_attempts", 3) or 3),
+            claim_lease_seconds=float(getattr(args, "claim_lease_seconds", 1800) or 1800),
+            allowed_paths=allowed_paths,
+            mode="autonomous",
         )
 
     def _init_or_load_run_state(
@@ -227,7 +332,7 @@ class RalphAutonomousPlugin(GoalCommandPlugin):
         from autonomous.run_state import RunState
 
         run_dir_rel = str(getattr(args, "auto_run_dir", ".gnhf/runs"))
-        run_root = ctx.project_root / run_dir_rel
+        run_root = Path(config.run_dir) if getattr(config, "run_dir", None) else ctx.project_root / run_dir_rel
         try:
             run_root.mkdir(parents=True, exist_ok=True)
         except OSError as e:
@@ -278,7 +383,8 @@ class RalphAutonomousPlugin(GoalCommandPlugin):
                 objective = task_file.read_text(encoding="utf-8").strip()
         run_state = RunState(run_dir=run_dir, run_id=run_id, objective=objective)
         run_state.state.objective = objective
-        run_state.persist()
+        # 新 run 的 state.json 延迟到 preflight 成功后首次持久化，避免它
+        # 自己被 Git 预检当成用户 untracked 改动；run_dir 空目录不影响 Git。
         ctx.log(f"🆕 新建 run_id={run_id}", "INFO")
         return run_state, run_dir
 
@@ -349,7 +455,26 @@ class RalphAutonomousPlugin(GoalCommandPlugin):
         from autonomous.smart_confirmation import SmartConfirmation
 
         smart_confirmation = SmartConfirmation()
-        # 5. DispatcherAdapter
+        # 5. 统一 EvidenceStore（绑定 RunState 已生成的 run_id 与实际 run_dir）
+        from engineering.evidence import EvidenceStore
+
+        evidence_store = EvidenceStore(run_dir=run_dir, run_id=run_state.state.run_id)
+        # 6. 可选 TaskList 票据源；未提供时不自动建票、不伪造任务完成。
+        tasklist_manager = None
+        if config.tasklist_id or config.tasklist_file:
+            from task_list_manager import TaskListManager
+
+            store_path = Path(config.tasklist_store)
+            if not store_path.is_absolute():
+                store_path = ctx.project_root / store_path
+            tasklist_manager = TaskListManager(storage_path=str(store_path))
+            if config.tasklist_file and not config.tasklist_id:
+                # 首参数为来源路径时自动创建独立清单，再将真实 ID 回写配置。
+                result = tasklist_manager.import_items(str(config.tasklist_file))
+                config.tasklist_id = result.tasklist_id
+                run_state.state.tasklist_id = config.tasklist_id
+                run_state.persist()
+        # 7. DispatcherAdapter（保留兼容组件，Dev/Fix 直接走详细 legacy API）
         from autonomous.dispatcher_adapter import DispatcherAdapter
 
         dispatcher_adapter = DispatcherAdapter(log=ctx.log)
@@ -407,6 +532,7 @@ class RalphAutonomousPlugin(GoalCommandPlugin):
             pass
 
         return {
+            "project_root": str(ctx.project_root),
             "notes_memory": notes_memory,
             "git_driver": git_driver,
             "auto_skill_loader": auto_skill_loader,
@@ -414,6 +540,8 @@ class RalphAutonomousPlugin(GoalCommandPlugin):
             "dispatcher_adapter": dispatcher_adapter,
             "sleep_guard": sleep_guard,
             "sleep_guard_enabled": sleep_guard_enabled,
+            "evidence_store": evidence_store,
+            "tasklist_manager": tasklist_manager,
             # 【新增】Ponytail 决策梯组件
             "ponytail_engine": ponytail_engine,
             "ponytail_mode": ponytail_mode,
@@ -452,13 +580,10 @@ class RalphAutonomousPlugin(GoalCommandPlugin):
         ponytail_engine = components.get("ponytail_engine")
         ponytail_mode = components.get("ponytail_mode")
         debt_collector = components.get("debt_collector")
-        # project_root 从 git_driver 获取（GitDriver 已有 repo_root）
-        project_root = "."
-        git_driver = components.get("git_driver")
-        if git_driver is not None and hasattr(git_driver, "repo_root"):
-            project_root = str(git_driver.repo_root)
+        # 统一使用插件注入的 project_root；GitDriver 仅暴露 _repo_root。
+        project_root = str(components.get("project_root") or ".")
 
-        return {
+        handlers = {
             StageKind.PLAN: PlanHandler(
                 auto_skill_loader=components["auto_skill_loader"],
                 notes_memory=components["notes_memory"],
@@ -478,6 +603,15 @@ class RalphAutonomousPlugin(GoalCommandPlugin):
                 git_driver=components["git_driver"],
                 test_command=test_command,
                 security_analyzer=security_analyzer,
+                test_timeout_sec=(
+                    config.test_timeout_sec if config is not None else 600.0
+                ),
+                smart_confirmation=components.get("smart_confirmation"),
+                evidence_store=components.get("evidence_store"),
+                approve_no_tests=(
+                    config.approve_no_tests if config is not None else ""
+                ),
+                tasklist_id=config.tasklist_id if config is not None else "",
                 # 【新增】注入 ponytail_engine + debt_collector + project_root
                 ponytail_engine=ponytail_engine,
                 debt_collector=debt_collector,
@@ -485,13 +619,20 @@ class RalphAutonomousPlugin(GoalCommandPlugin):
             ),
             StageKind.FIX: FixHandler(
                 dispatcher_adapter=components["dispatcher_adapter"],
-                max_fix_attempts=2,
+                max_fix_attempts=(
+                    config.max_fix_attempts if config is not None else 2
+                ),
                 # 【新增】注入 ponytail_engine + project_root + ponytail_mode
                 ponytail_engine=ponytail_engine,
                 project_root=project_root,
                 ponytail_mode=ponytail_mode,
             ),
         }
+        if StageKind.REVIEW in (config.stage_order if config is not None else []):
+            from autonomous.handlers.review_handler import ReviewHandler
+
+            handlers[StageKind.REVIEW] = ReviewHandler()
+        return handlers
 
 
 __all__ = ["RalphAutonomousPlugin"]

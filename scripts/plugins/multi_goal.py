@@ -28,6 +28,7 @@ class MultiGoalPlugin(GoalCommandPlugin):
             "loop",
             "autonomous",
             "loop-engineering",
+            "project-full-lifecycle",
         }
 
     @property
@@ -46,5 +47,9 @@ class MultiGoalPlugin(GoalCommandPlugin):
         )
         return dispatch_agent_v2_with_multi_goal(
             root_goal_id=args.multi_goal,
+            max_concurrent=getattr(args, "max_concurrent", 10),
+            reuse_threshold=getattr(args, "reuse_threshold", 0.85),
+            reuse_enabled=not getattr(args, "disable_iteration_reuse", False),
+            report_format=getattr(args, "goal_report", None),
             project_root=str(ctx.project_root),
         )

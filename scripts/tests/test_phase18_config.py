@@ -35,7 +35,7 @@ class TestAutonomousConfigDefaults(unittest.TestCase):
         # max_tokens 默认 0（表示不限制）
         self.assertEqual(c.max_tokens, 0)
         self.assertEqual(c.test_command, "python3 -m unittest discover -s tests -p 'test_*.py'")
-        self.assertTrue(c.auto_commit)
+        self.assertFalse(c.auto_commit)
         self.assertTrue(c.sleep_guard_enabled)
         self.assertEqual(c.confirm_mode, "smart")
         self.assertEqual(c.extra, {})

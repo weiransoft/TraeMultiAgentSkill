@@ -30,7 +30,11 @@ from dispatch.legacy import (  # noqa: F401
     _is_overall_success,  # 3 处 test_loop_goal
     _module_level_single_dispatch,  # 2 处 test_goal_orchestrator
 )
-from cli.parser import parse_arguments  # 4 处 test 引用  # noqa: F401
+from cli.parser import (  # 4 处 test 引用  # noqa: F401
+    parse_arguments,
+    validate_auto_stage_order,
+    validate_fusion_args,
+)
 
 
 # Phase 17 v3 P1-8：模块级跟踪所有已启动的 watcher（weakref 防泄漏）
@@ -44,7 +48,8 @@ def main_compat() -> int:
     """兼容旧 main() — 走新 dispatcher 路径。
 
     Returns:
-        int: 进程退出码（0 = 成功，1 = 失败）
+        int: 进程退出码（0=成功，1=执行失败，2=预检/参数错误，
+        3=旧 autonomous stop_when，4=等待用户补充信息）
     """
     args = parse_arguments()
     return _dispatch_through_v3(args)
@@ -69,9 +74,86 @@ def _dispatch_through_v3(args) -> int:
 
     # 项目根目录校验（与 god module line 1317-1322 行为一致）
     project_root = Path(args.project_root).resolve()
-    if not project_root.exists():
-        log(f"❌ 项目根目录不存在：{project_root}", "ERROR")
+    if not project_root.exists() or not project_root.is_dir():
+        log(f"❌ 项目根目录不存在或不是目录：{project_root}", "ERROR")
+        return 2
+
+    # 单独使用 --lifecycle-resume 也显式选择八阶段模式；必须在文档预检和
+    # dispatcher.matches 之前设置，且不激活 autonomous。
+    lifecycle_resume_present = bool(getattr(args, "resume_run_id", None))
+    if lifecycle_resume_present:
+        args.project_full_lifecycle = True
+
+    fusion_error = validate_fusion_args(args, project_root)
+    if fusion_error:
+        log(f"❌ CLI 参数预检失败：{fusion_error}", "ERROR")
+        return 2
+    auto_mode_present = bool(
+        getattr(args, "autonomous", False)
+        or (getattr(args, "auto_resume", None) and not lifecycle_resume_present)
+        or getattr(args, "auto_resume_latest", False)
+    )
+    stage_error = validate_auto_stage_order(args)
+    if stage_error:
+        # 架构 §5.1：未知 auto-stage-order 属运行参数错误，退出 1。
+        log(f"❌ 执行参数无效：{stage_error}", "ERROR")
         return 1
+    if getattr(args, "auto_review", False) and auto_mode_present:
+        # 显式 auto-review 等价于在 Ralph 阶段序列末尾加入 review；
+        # 已存在时不重复追加，后续 _build_stage_handlers 会构造 ReviewHandler。
+        raw_stages = getattr(args, "auto_stage_order", None) or "plan,dev,verify,fix"
+        stages = [part.strip() for part in raw_stages.split(",") if part.strip()]
+        if "review" not in stages:
+            stages.append("review")
+        args.auto_stage_order = ",".join(stages)
+    confirm_mode = getattr(args, "auto_confirm_mode", "smart")
+    if confirm_mode != "smart":
+        # 当前 SmartConfirmation 只有统一风险策略，没有等价的纯白名单/
+        # 黑名单模式；明确报不支持，不能静默按 smart 执行。
+        log(
+            f"❌ --auto-confirm-mode={confirm_mode} 当前未接入执行策略；"
+            "仅支持 smart，或通过 --approval-file 提供显式审批",
+            "ERROR",
+        )
+        return 2
+    if getattr(args, "test_command", None):
+        # 独立 lifecycle 入口约定 test_command 优先；同步给 Ralph 旧字段，
+        # 使同一参数在两条执行链上具有一致含义。
+        args.auto_test_command = args.test_command
+    if getattr(args, "auto_resume", None) and getattr(args, "auto_resume_latest", False):
+        log("❌ --auto-resume 与 --auto-resume-latest 互斥", "ERROR")
+        return 2
+    if getattr(args, "auto_commit", False) and getattr(args, "auto_no_commit", False):
+        log(
+            "⚠️ --auto-commit 与 --auto-no-commit 同时出现："
+            "no-commit 优先，本次不自动提交",
+            "WARNING",
+        )
+        args.auto_commit = False
+
+    review_base = getattr(args, "review_base", None)
+    if review_base:
+        if review_base.startswith("-"):
+            log("❌ --review-base 必须是有效 commit-ish，不能以 '-' 开头（防选项注入）", "ERROR")
+            return 1
+        import subprocess
+
+        try:
+            resolved_base = subprocess.run(
+                ["git", "rev-parse", "--verify", f"{review_base}^{{commit}}", "--"],
+                cwd=str(project_root),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log(f"❌ --review-base 解析失败：{exc}", "ERROR")
+            return 1
+        if resolved_base.returncode != 0:
+            detail = (resolved_base.stderr or resolved_base.stdout or "").strip()
+            log(f"❌ --review-base 不是有效 commit-ish：{review_base}（{detail}）", "ERROR")
+            return 1
 
     # 构建 PluginContext（风险-5 修正：dry_run 由 dispatcher 内部检查）
     ctx = PluginContext(
@@ -88,7 +170,7 @@ def _dispatch_through_v3(args) -> int:
         dispatcher.validate_mutex(args)
     except MutexViolationError as e:
         log(f"❌ {e}", "ERROR")
-        return 1
+        return 2
 
     # v2.10 + v2.11：特殊模式 flag 的统一互斥校验（放在路由分发之前，确保任何顺序下互斥都生效）
     proposal_mode = getattr(args, "proposal_review", False)
@@ -105,68 +187,129 @@ def _dispatch_through_v3(args) -> int:
     bt_exec_only = getattr(args, "browser_test_exec_only", False)
     bt_flags_present = bt_mode or bt_plan_only or bt_exec_only
 
-    autonomous_present = getattr(args, "autonomous", False)
-    loop_present = args.loop and args.loop > 1
+    autonomous_present = auto_mode_present
+    lifecycle_present = getattr(args, "project_full_lifecycle", False)
+    long_task_present = autonomous_present or lifecycle_present
+    loop_present = getattr(args, "loop", 1) and getattr(args, "loop", 1) > 1
     multi_goal_present = bool(getattr(args, "multi_goal", None))
+
+    lifecycle_doc_flags = (
+        ("prd_path", "--prd-path"),
+        ("architecture_path", "--architecture-path"),
+        ("ui_design_path", "--ui-design-path"),
+        ("test_plan_path", "--test-plan-path"),
+        ("spec_path", "--spec-path"),
+    )
+    if not lifecycle_present:
+        ignored_docs = [flag for attr, flag in lifecycle_doc_flags if getattr(args, attr, None)]
+        if ignored_docs:
+            log(
+                "❌ 以下输入参数仅由 --project-full-lifecycle 消费，请显式启用该模式："
+                + "、".join(ignored_docs),
+                "ERROR",
+            )
+            return 2
+
+    if lifecycle_present:
+        lifecycle_conflicts = (
+            ("autonomous", autonomous_present),
+            ("loop-engineering", getattr(args, "loop_engineering", False)),
+            ("multi-goal", multi_goal_present),
+            ("goal-resume", bool(getattr(args, "goal_resume", None))),
+            ("goal-cancel", bool(getattr(args, "goal_cancel", None))),
+            ("goal-graph", bool(getattr(args, "goal_graph", None))),
+            ("loop", loop_present),
+            ("goal", getattr(args, "goal", None) is not None),
+        )
+        conflict_names = [name for name, present in lifecycle_conflicts if present]
+        if conflict_names:
+            log(
+                "❌ --project-full-lifecycle 与以下模式互斥："
+                + "、".join(conflict_names),
+                "ERROR",
+            )
+            return 2
+
+    unsupported_goal_relations = []
+    if getattr(args, "goal_parent", None):
+        unsupported_goal_relations.append("--goal-parent")
+    if getattr(args, "goal_depends_explicit", False) or getattr(args, "goal_depends", None):
+        unsupported_goal_relations.append("--goal-depends")
+    if (
+        getattr(args, "goal_aggregation_explicit", False)
+        or getattr(args, "goal_aggregation", "AND") != "AND"
+    ):
+        unsupported_goal_relations.append("--goal-aggregation")
+    if unsupported_goal_relations:
+        log(
+            "❌ 当前单 Goal 创建路径不支持 "
+            + "、".join(unsupported_goal_relations)
+            + "；这些参数仅用于已有多 Goal DAG，请先通过 GoalRegistry/TaskList 建立关系",
+            "ERROR",
+        )
+        return 2
 
     # proposal-review 与 business-flow-analysis 互斥
     if proposal_flags_present and bfa_flags_present:
         log("❌ --proposal-review 系列与 --business-flow-analysis 系列互斥，不能同时使用", "ERROR")
-        return 1
+        return 2
 
     # v2.12：browser-test 系列与 proposal-review / business-flow-analysis 互斥
     if bt_flags_present and (proposal_flags_present or bfa_flags_present):
         log("❌ --browser-test 系列与 --proposal-review / --business-flow-analysis 系列互斥，不能同时使用", "ERROR")
-        return 1
+        return 2
 
     # 特殊模式之间内部互斥（browser-test 三个子模式只能选一个）
     if sum([bt_mode, bt_plan_only, bt_exec_only]) > 1:
         log("❌ --browser-test / --browser-test-plan-only / --browser-test-exec-only 三者互斥，只能选一个", "ERROR")
-        return 1
+        return 2
 
-    # proposal-review 与 --autonomous / --loop / --multi-goal 互斥
+    # proposal-review 与长任务 / --loop / --multi-goal 互斥
     if proposal_flags_present:
-        if autonomous_present:
-            log("❌ --proposal-review 系列与 --autonomous 互斥", "ERROR"); return 1
+        if long_task_present:
+            log("❌ --proposal-review 系列与 autonomous/project-full-lifecycle 互斥", "ERROR"); return 2
         if loop_present:
-            log("❌ --proposal-review 系列与 --loop 互斥", "ERROR"); return 1
+            log("❌ --proposal-review 系列与 --loop 互斥", "ERROR"); return 2
         if multi_goal_present:
-            log("❌ --proposal-review 系列与 --multi-goal 互斥", "ERROR"); return 1
+            log("❌ --proposal-review 系列与 --multi-goal 互斥", "ERROR"); return 2
 
-    # business-flow-analysis 与 --autonomous / --loop / --multi-goal 互斥
+    # business-flow-analysis 与长任务 / --loop / --multi-goal 互斥
     if bfa_flags_present:
-        if autonomous_present:
-            log("❌ --business-flow-analysis 与 --autonomous 互斥", "ERROR"); return 1
+        if long_task_present:
+            log("❌ --business-flow-analysis 与 autonomous/project-full-lifecycle 互斥", "ERROR"); return 2
         if loop_present:
-            log("❌ --business-flow-analysis 与 --loop 互斥", "ERROR"); return 1
+            log("❌ --business-flow-analysis 与 --loop 互斥", "ERROR"); return 2
         if multi_goal_present:
-            log("❌ --business-flow-analysis 与 --multi-goal 互斥", "ERROR"); return 1
+            log("❌ --business-flow-analysis 与 --multi-goal 互斥", "ERROR"); return 2
 
-    # v2.12：browser-test 与 --autonomous / --loop / --multi-goal 互斥
+    # v2.12：browser-test 与长任务 / --loop / --multi-goal 互斥
     if bt_flags_present:
-        if autonomous_present:
-            log("❌ --browser-test 系列与 --autonomous 互斥", "ERROR"); return 1
+        if long_task_present:
+            log("❌ --browser-test 系列与 autonomous/project-full-lifecycle 互斥", "ERROR"); return 2
         if loop_present:
-            log("❌ --browser-test 系列与 --loop 互斥", "ERROR"); return 1
+            log("❌ --browser-test 系列与 --loop 互斥", "ERROR"); return 2
         if multi_goal_present:
-            log("❌ --browser-test 系列与 --multi-goal 互斥", "ERROR"); return 1
+            log("❌ --browser-test 系列与 --multi-goal 互斥", "ERROR"); return 2
 
     # --- 路由分发 ---
 
     # v2.10：proposal-review 系列路由
     if proposal_flags_present:
-        _handle_proposal_review_mode(args, project_root, proposal_mode, research_only, review_only)
-        return 0
+        return _handle_proposal_review_mode(
+            args, project_root, proposal_mode, research_only, review_only
+        )
 
     # v2.11：business-flow-analysis 系列路由
     if bfa_flags_present:
-        _handle_business_flow_analysis_mode(args, project_root, bfa_mode, bfa_design_only)
-        return 0
+        return _handle_business_flow_analysis_mode(
+            args, project_root, bfa_mode, bfa_design_only
+        )
 
     # v2.12：browser-test 系列路由
     if bt_flags_present:
-        _handle_browser_test_mode(args, project_root, bt_mode, bt_plan_only, bt_exec_only)
-        return 0
+        return _handle_browser_test_mode(
+            args, project_root, bt_mode, bt_plan_only, bt_exec_only
+        )
 
     # Phase 17 v3 §2.9：启动 hot reload watcher（如启用）
     # 关键：放在 validate_mutex 之后（避免无效 args 启动 watcher）
@@ -175,29 +318,35 @@ def _dispatch_through_v3(args) -> int:
     # 风险-2 修正：--task 必填校验（与 god module line 1339-1348 行为一致）
     # 排除模式：goal_graph / goal_cancel / goal_resume / multi_goal /
     #          loop > 1 / goal 不为 None
-    if not args.task and not (
-        args.goal_graph
-        or args.goal_cancel
-        or args.goal_resume
-        or args.multi_goal
-        or args.loop > 1
-        or args.goal is not None
+    if not getattr(args, "task", "") and not (
+        getattr(args, "goal_graph", None)
+        or getattr(args, "goal_cancel", None)
+        or getattr(args, "goal_resume", None)
+        or getattr(args, "multi_goal", None)
+        or getattr(args, "loop", 1) > 1
+        or getattr(args, "goal", None) is not None
         or getattr(args, "loop_engineering", False)
+        or lifecycle_present
+        or auto_mode_present
     ):
         log(
             "❌ --task 必填（除非使用 --goal-graph / --goal-cancel / "
             "--goal-resume / --multi-goal / --loop / --goal / "
-            "--loop-engineering 模式）",
+            "--loop-engineering / --project-full-lifecycle / --autonomous 模式）",
             "ERROR",
         )
-        return 1
+        return 2
 
-    # 任务文件校验（与 god module line 1351-1359 行为一致）
+    # 任务文件校验（相对路径统一基于 project_root；绝对路径须位于项目内）
     if getattr(args, "task_file", None):
-        task_file = project_root / args.task_file
-        if not task_file.exists():
-            log(f"❌ 任务文件不存在：{task_file}", "ERROR")
-            return 1
+        task_file = _resolve_project_input(
+            project_root, args.task_file, "--task-file", must_exist=True
+        )
+        if task_file is None:
+            return 2
+        if not task_file.is_file():
+            log(f"❌ 任务文件不是普通文件：{task_file}", "ERROR")
+            return 2
 
     # 调度（V3 dispatcher 入口）
     result = dispatcher.dispatch(args, ctx)
@@ -219,7 +368,15 @@ def _dispatch_through_v3(args) -> int:
         )
         return 0 if success else 1
 
-    # 有 plugin 匹配：result.success 决定退出码
+    # 有 plugin 匹配：插件显式 exit_code 优先（0/1/2/3/4/130）；
+    # 未写 ctx.extra 的旧插件继续按 bool(result.success) 映射 0/1。
+    explicit_exit_code = ctx.extra.get("exit_code")
+    if explicit_exit_code is not None:
+        try:
+            return int(explicit_exit_code)
+        except (TypeError, ValueError):
+            log(f"❌ 插件返回非法 exit_code：{explicit_exit_code!r}", "ERROR")
+            return 1
     return 0 if result.success else 1
 
 
@@ -310,6 +467,41 @@ def _safe_watcher_stop(watcher) -> None:
         _facade_logger.warning(f"[facade] watcher.stop 异常：{e}")
 
 
+def _resolve_project_input(
+    project_root: Path,
+    value: str,
+    flag: str,
+    *,
+    must_exist: bool = True,
+    expect_dir: bool = False,
+) -> Optional[Path]:
+    """解析 CLI 文件/目录输入；相对路径不得越出 project_root。
+
+    显式绝对路径按架构 §5.1 作为用户只读输入允许读取；相对路径统一以
+    project_root 为基准，而不是启动 shell 的 cwd。失败时记录日志并返回 None。
+    """
+    raw = Path(value).expanduser()
+    if raw.is_absolute():
+        candidate = raw.resolve()
+    else:
+        root = project_root.resolve()
+        candidate = (root / raw).resolve()
+        if candidate != root and root not in candidate.parents:
+            log(f"❌ {flag} 相对路径越出项目根：{value} → {candidate}", "ERROR")
+            return None
+
+    if must_exist and not candidate.exists():
+        log(f"❌ {flag} 指定路径不存在：{candidate}", "ERROR")
+        return None
+    if expect_dir and not candidate.is_dir():
+        log(f"❌ {flag} 必须是目录：{candidate}", "ERROR")
+        return None
+    if not expect_dir and not candidate.is_file():
+        log(f"❌ {flag} 必须是普通文件：{candidate}", "ERROR")
+        return None
+    return candidate
+
+
 # === v2.10：方案撰写全流程 Proposal Review 工作流处理 ===
 
 
@@ -319,8 +511,8 @@ def _handle_proposal_review_mode(
     proposal_mode: bool,
     research_only: bool,
     review_only: bool,
-) -> None:
-    """v2.10：处理 proposal-review 系列 flag。
+) -> int:
+    """v2.10：处理 proposal-review 系列 flag；返回 0 或预检码 2。
 
     此工作流是提示词层执行的——宿主 LLM 负责按 SKILL.md 的五阶段定义
     执行业界调研→方案撰写→多角色交叉评审→共识收敛→闭环修改。
@@ -365,12 +557,13 @@ def _handle_proposal_review_mode(
 
         if not proposal_doc:
             log("❌ --proposal-review-only 需要配合 --proposal-doc 指定待评审方案路径", "ERROR")
-            return
+            return 2
 
-        proposal_path = Path(proposal_doc)
-        if not proposal_path.exists():
-            log(f"❌ 待评审方案文档不存在: {proposal_path}", "ERROR")
-            return
+        proposal_path = _resolve_project_input(
+            project_root, proposal_doc, "--proposal-doc"
+        )
+        if proposal_path is None:
+            return 2
 
         log(f"📖 待评审方案: {proposal_path}", "INFO")
         log("📖 宿主 LLM 执行指令：", "INFO")
@@ -417,6 +610,7 @@ def _handle_proposal_review_mode(
     log("", "INFO")
     log("✅ 工作流指令已输出，宿主 LLM 请按以上指令执行。", "SUCCESS")
     log("   详细说明见 SKILL.md 「方案撰写全流程」章节", "INFO")
+    return 0
 
 
 # === v2.11：业务动线分析与页面设计闭环 ===
@@ -427,8 +621,8 @@ def _handle_business_flow_analysis_mode(
     project_root: Path,
     bfa_mode: bool,
     bfa_design_only: bool,
-) -> None:
-    """v2.11：处理 business-flow-analysis 系列 flag。
+) -> int:
+    """v2.11：处理 business-flow-analysis 系列 flag；返回 0 或预检码 2。
 
     此工作流是提示词层执行的——宿主 LLM 负责按 SKILL.md 六阶段定义
     执行业务动线分析和页面设计闭环。脚本层仅做最小拦截，输出结构化指令。
@@ -450,6 +644,21 @@ def _handle_business_flow_analysis_mode(
     skip_design = getattr(args, "skip_design", False)
     analysis_report = getattr(args, "analysis_report", None)
 
+    # 显式输入先校验，避免输出“成功”指令后宿主才发现文件不存在。
+    resolved_analysis_report = None
+    if bfa_design_only:
+        if not analysis_report:
+            log("❌ --business-flow-design-only 需要配合 --analysis-report 指定分析报告路径", "ERROR")
+            return 2
+        resolved_analysis_report = _resolve_project_input(
+            project_root, analysis_report, "--analysis-report"
+        )
+        if resolved_analysis_report is None:
+            return 2
+    if skip_su and su_json_path:
+        if _resolve_project_input(project_root, su_json_path, "--su-json-path") is None:
+            return 2
+
     log("=" * 60, "INFO")
     log("🔍 v2.11 业务动线分析与页面设计闭环已启动", "INFO")
     log("=" * 60, "INFO")
@@ -461,15 +670,7 @@ def _handle_business_flow_analysis_mode(
         log("\n【模式】跳动线分析，直接进入页面设计", "INFO")
         log("=" * 40, "INFO")
 
-        if not analysis_report:
-            log("❌ --business-flow-design-only 需要配合 --analysis-report 指定分析报告路径", "ERROR")
-            return
-
-        report_path = Path(analysis_report)
-        if not report_path.exists():
-            log(f"❌ 业务动线分析报告不存在: {report_path}", "ERROR")
-            return
-
+        report_path = resolved_analysis_report
         log(f"📖 分析报告: {report_path}", "INFO")
         log("📖 宿主 LLM 执行指令：", "INFO")
         log("  Phase 2 — 缺失页面详细设计（GAP-DESIGN 9 段式）", "INFO")
@@ -562,6 +763,7 @@ def _handle_business_flow_analysis_mode(
     log("", "INFO")
     log("✅ 工作流指令已输出，宿主 LLM 请按以上指令执行。", "SUCCESS")
     log("   详细说明见 SKILL.md 「业务动线分析与页面设计闭环」章节", "INFO")
+    return 0
 
 
 # === v2.12：浏览器端页面功能与视觉测试闭环 ===
@@ -573,8 +775,8 @@ def _handle_browser_test_mode(
     bt_mode: bool,
     bt_plan_only: bool,
     bt_exec_only: bool,
-) -> None:
-    """v2.12：处理 browser-test 系列 flag。
+) -> int:
+    """v2.12：处理 browser-test 系列 flag；返回 0 或预检码 2。
 
     提示词层工作流——测试规划/评审/执行由宿主 LLM 驱动浏览器工具完成，
     脚本层输出结构化工作流指令 + 提供 browser_test_recorder.py 确定性记录器。
@@ -595,6 +797,23 @@ def _handle_browser_test_mode(
     plan_dir = getattr(args, "test_plan_dir", None)
     reuse_flow = getattr(args, "reuse_flow_analysis", None)
 
+    resolved_plan_dir = None
+    if bt_exec_only:
+        if not plan_dir:
+            log("❌ --browser-test-exec-only 必须配合 --test-plan-dir 指定计划目录", "ERROR")
+            return 2
+        resolved_plan_dir = _resolve_project_input(
+            project_root, plan_dir, "--test-plan-dir", expect_dir=True
+        )
+        if resolved_plan_dir is None:
+            return 2
+        if not target_url:
+            log("❌ 执行模式必须提供 --target-url", "ERROR")
+            return 2
+    if reuse_flow:
+        if _resolve_project_input(project_root, reuse_flow, "--reuse-flow-analysis") is None:
+            return 2
+
     log("=" * 60, "INFO")
     log("🌐 v2.12 浏览器端页面功能与视觉测试闭环已启动", "INFO")
     log("=" * 60, "INFO")
@@ -606,19 +825,13 @@ def _handle_browser_test_mode(
     if bt_exec_only:
         # 仅执行：校验已有计划四件套
         log("\n【模式】跳过规划与评审，直接执行已有测试计划", "INFO")
-        if not plan_dir:
-            log("❌ --browser-test-exec-only 必须配合 --test-plan-dir 指定计划目录", "ERROR")
-            return
-        pd = Path(plan_dir)
+        pd = resolved_plan_dir
         required = ["test-plan.md", "test-datasets.json", "test-cases.json",
                     "test-execution-plan.json"]
-        missing = [f for f in required if not (pd / f).exists()]
+        missing = [f for f in required if not (pd / f).is_file()]
         if missing:
             log(f"❌ 测试计划目录缺文件: {missing}（目录: {pd}）", "ERROR")
-            return
-        if not target_url:
-            log("❌ 执行模式必须提供 --target-url", "ERROR")
-            return
+            return 2
         log(f"📖 计划目录校验通过: {pd}", "INFO")
         log("📖 宿主 LLM 执行指令：", "INFO")
         log("  按 docs/spec/role-prompts/browser-test-execution.md 执行：", "INFO")
@@ -685,6 +898,7 @@ def _handle_browser_test_mode(
     log("", "INFO")
     log("✅ 工作流指令已输出，宿主 LLM 请按以上指令执行。", "SUCCESS")
     log("   详细说明见 SKILL.md 「浏览器端页面功能与视觉测试闭环」章节", "INFO")
+    return 0
 
 
 __all__ = [

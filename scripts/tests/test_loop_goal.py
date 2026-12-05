@@ -2051,7 +2051,9 @@ class TestPhase12Fixes_DispatchFnTypeSignature(unittest.TestCase):
         # 通过 __annotations__ 读取（含类体内 type alias）
         annotations = getattr(LoopGoalExecutor, '__annotations__', {})
         # 备用：通过 inspect.get_annotations 读取（含继承的）
-        all_annotations = inspect.get_annotations(LoopGoalExecutor)
+        # inspect.get_annotations 自 Python 3.10 才提供；项目声明支持
+        # 3.8/3.9，因此测试直接读取类 __annotations__，保持同一断言目的。
+        all_annotations = dict(getattr(LoopGoalExecutor, "__annotations__", {}))
         # 合并两个来源
         merged = {**annotations, **all_annotations}
         # 类型别名在类体中（Python 3.12+）也会出现在 annotations 中

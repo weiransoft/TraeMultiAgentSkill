@@ -10,6 +10,7 @@ from plugins.multi_goal import MultiGoalPlugin
 from plugins.loop import LoopGoalPlugin
 from plugins.loop_engineering import LoopEngineeringPlugin
 from plugins.autonomous import RalphAutonomousPlugin
+from plugins.project_lifecycle import ProjectLifecyclePlugin
 
 
 class TestABCContract(unittest.TestCase):
@@ -70,6 +71,7 @@ class TestBuiltinPluginsContract(unittest.TestCase):
         self.assertIsNotNone(LoopGoalPlugin)
         self.assertIsNotNone(LoopEngineeringPlugin)
         self.assertIsNotNone(RalphAutonomousPlugin)
+        self.assertIsNotNone(ProjectLifecyclePlugin)
 
 
 class TestBuiltinPluginsStateless(unittest.TestCase):
@@ -81,8 +83,8 @@ class TestBuiltinPluginsStateless(unittest.TestCase):
         plugin_classes = set()
         for p in builtin1:
             plugin_classes.add(type(p))
-        self.assertEqual(len(plugin_classes), 7, "内置 plugin 应该是 7 个不同 class")
+        self.assertEqual(len(plugin_classes), 8, "内置 plugin 应该是 8 个不同 class")
 
-    def test_builtins_count_is_7(self):
-        # Phase 18 + Loop Engineering：共 7 个内置 plugin
-        self.assertEqual(len(BUILTIN_PLUGINS), 7)
+    def test_builtins_count_is_8(self):
+        # Phase 18 + Loop Engineering + Project Lifecycle：共 8 个内置 plugin
+        self.assertEqual(len(BUILTIN_PLUGINS), 8)

@@ -126,20 +126,41 @@ def dispatch_agent_v2(agent_type: str, task: str, task_id: Optional[str] = None,
 # ============================================================
 def _dispatch_via_claude_code(agent_type: str, task: str, task_id: Optional[str],
                              project_root: str, progress: Dict,
-                             ponytail_prompt: str = "") -> bool:
-    """通过 Claude Code SubAgent 调度。
+                             ponytail_prompt: str = "",
+                             extra_context: Optional[Dict[str, Any]] = None) -> bool:
+    """通过 Claude Code SubAgent 调度（旧 bool 契约）。
 
-    v2 修订：新增 ponytail_prompt 参数，支持 DevHandler/FixHandler 注入决策梯。
-    ponytail_prompt 非空时，追加到 context dict 的 ponytail_decision_ladder 字段，
-    被 _build_agent_prompt 用 json.dumps 拼到 LLM prompt 末尾。
+    新调用方需要 output/error/request_id 等真实结果时使用
+    :func:`_invoke_claude_code_detailed`。本函数仅保留 bool 返回值，避免
+    破坏既有 dispatch 调用与测试。
+    """
+    return bool(
+        _invoke_claude_code_detailed(
+            agent_type,
+            task,
+            task_id,
+            project_root,
+            progress,
+            ponytail_prompt=ponytail_prompt,
+            extra_context=extra_context,
+        ).get("success")
+    )
 
-    Args:
-        agent_type: agent 类型
-        task: 任务描述
-        task_id: 任务 ID
-        project_root: 项目根目录
-        progress: 进度字典
-        ponytail_prompt: Ponytail 决策梯 prompt 片段（可选，由 DevHandler/FixHandler 注入）
+
+def _invoke_claude_code_detailed(
+    agent_type: str,
+    task: str,
+    task_id: Optional[str],
+    project_root: str,
+    progress: Dict,
+    ponytail_prompt: str = "",
+    extra_context: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """执行 Claude Code SubAgent 并保留适配器的完整真实结果。
+
+    ``extra_context`` 与默认 context 浅合并，调用方可注入 run_id、
+    attempt_id、allowed_paths、no_commit/no_push 等审计字段；默认的
+    Ponytail 与 Karpathy 字段不会因未传额外上下文而丢失。
     """
     try:
         # 1. 初始化 Claude Code SubAgent 适配器
@@ -168,12 +189,25 @@ def _dispatch_via_claude_code(agent_type: str, task: str, task_id: Optional[str]
             # _build_agent_prompt 会把 context 用 json.dumps 拼到 prompt 末尾
             'ponytail_decision_ladder': ponytail_prompt,
         }
+        if extra_context:
+            context.update(dict(extra_context))
 
         # 4. 调用 subagent
         log(f'🤖 调用 Claude Code SubAgent: {agent_type}', 'INFO')
         result = adapter.invoke_agent(agent_type, task, context)
+        if not isinstance(result, dict):
+            result = {
+                "success": bool(getattr(result, "success", False)),
+                "output": getattr(result, "output", ""),
+                "error": getattr(result, "error", ""),
+                "timed_out": getattr(result, "timed_out", False),
+            }
+        else:
+            result = dict(result)
+        result.setdefault("output", "")
+        result.setdefault("error", "")
 
-        # 5. 处理结果
+        # 5. 处理结果；完整字段原样返回给详细调用方。
         if result.get('success'):
             log(f'✅ SubAgent 调用成功', 'SUCCESS')
             log(f'   平台：{result.get("platform", "unknown")}', 'INFO')
@@ -181,43 +215,54 @@ def _dispatch_via_claude_code(agent_type: str, task: str, task_id: Optional[str]
             if result.get('output'):
                 log(f'\n{result["output"]}', 'INFO')
 
-            # 6. 更新进度
+            # 6. 更新进度；进度文件写入失败不能把真实 Agent 结果反转。
             if actual_task_id:
-                from trae_agent_dispatch import update_task_status
-                update_task_status(
-                    progress,
-                    actual_task_id,
-                    '✅ 已完成',
-                    f'任务已完成，角色：{agent_type}',
-                    project_root
-                )
-
-            return True
+                try:
+                    from trae_agent_dispatch import update_task_status
+                    update_task_status(
+                        progress,
+                        actual_task_id,
+                        '✅ 已完成',
+                        f'任务已完成，角色：{agent_type}',
+                        project_root
+                    )
+                except Exception as progress_error:
+                    log(f'⚠️ 更新任务进度失败（不影响执行结果）：{progress_error}', 'WARNING')
+            return result
         else:
             error_msg = result.get('error', '未知错误')
             # v2.8.4：传递超时信息，供 handler/loop_controller 熔断判断
             timed_out = result.get('timed_out', False)
             if timed_out:
                 error_msg = f'host_llm_timeout: {error_msg}'
+                result['error'] = error_msg
             log(f'❌ SubAgent 调用失败：{error_msg}', 'ERROR')
 
             if actual_task_id:
-                from trae_agent_dispatch import update_task_status
-                update_task_status(
-                    progress,
-                    actual_task_id,
-                    '❌ 失败',
-                    f'SubAgent 调用失败：{error_msg}',
-                    project_root
-                )
+                try:
+                    from trae_agent_dispatch import update_task_status
+                    update_task_status(
+                        progress,
+                        actual_task_id,
+                        '❌ 失败',
+                        f'SubAgent 调用失败：{error_msg}',
+                        project_root
+                    )
+                except Exception as progress_error:
+                    log(f'⚠️ 更新任务进度失败（不影响执行结果）：{progress_error}', 'WARNING')
 
-            return False
+            return result
 
     except Exception as e:
         log(f'❌ Claude Code SubAgent 调度失败：{e}', 'ERROR')
         import traceback
         traceback.print_exc()
-        return False
+        return {
+            "success": False,
+            "output": "",
+            "error": f"{type(e).__name__}: {e}",
+            "exception": type(e).__name__,
+        }
 
 
 # ============================================================
@@ -847,6 +892,7 @@ __all__ = [
     "_is_overall_success",
     "dispatch_agent_v2",
     "dispatch_agent",
+    "_invoke_claude_code_detailed",
     "_module_level_single_dispatch",
     "dispatch_agent_v2_with_loop_goal",
     "dispatch_agent_v2_with_goal_resume",

@@ -142,8 +142,10 @@ class TestIntegration01EndToEnd(unittest.TestCase):
         # notes.md 包含 Final Summary
         notes = (self.tmpdir / "notes.md").read_text(encoding="utf-8")
         self.assertIn("Final Summary", notes)
-        # 至少 commit 1 次
-        self.assertGreaterEqual(controller._run_state.state.commits_made, 1)
+        # 安全默认 no-commit：成功不等于自动 stage/commit。
+        self.assertEqual(controller._run_state.state.commits_made, 0)
+        controller._git_driver.commit.assert_not_called()
+        controller._git_driver.commit_paths.assert_not_called()
 
 
 # ---------------------------------------------------------------------- #
@@ -183,7 +185,7 @@ class TestIntegration02Resume(unittest.TestCase):
         # status 可能是 pending/failed/running/aborted 之一（取决于 run_one_iteration 是否 mark_running）
         self.assertIn(
             new_state.state.status,
-            ("pending", "failed", "running", "aborted"),
+            ("pending", "preflight", "failed", "running", "aborted"),
         )
         # can_resume
         ctx = new_state.get_resume_context()

@@ -56,8 +56,8 @@ class TestPonytailRegressionPhase18(unittest.TestCase):
         iter_ctx.current_plan = "测试任务"
         iter_ctx.run_id = "test-run"
 
-        with patch("dispatch.legacy._dispatch_via_claude_code") as mock_dispatch:
-            mock_dispatch.return_value = True
+        with patch("dispatch.legacy._invoke_claude_code_detailed") as mock_dispatch:
+            mock_dispatch.return_value = {"success": True, "output": "ok"}
 
             # 无 ponytail_engine（向后兼容）
             dh = DevHandler(
@@ -85,8 +85,8 @@ class TestPonytailRegressionPhase18(unittest.TestCase):
             "test_output_tail": "AssertionError: failed",
         }
 
-        with patch("dispatch.legacy._dispatch_via_claude_code") as mock_dispatch:
-            mock_dispatch.return_value = True
+        with patch("dispatch.legacy._invoke_claude_code_detailed") as mock_dispatch:
+            mock_dispatch.return_value = {"success": True, "output": "ok"}
 
             # 无 ponytail_engine（向后兼容）
             fh = FixHandler(
@@ -118,7 +118,8 @@ class TestPonytailRegressionPhase18(unittest.TestCase):
             # 无 ponytail_engine 和 debt_collector（向后兼容）
             vh = VerifyHandler(
                 git_driver=None,
-                test_command="",  # 不执行测试
+                test_command="",  # 显式批准无测试 N/A 后仅检查 Ponytail
+                approve_no_tests="测试债务检测，用户批准无测试 N/A",
                 security_analyzer="builtin",
                 ponytail_engine=None,
                 debt_collector=None,

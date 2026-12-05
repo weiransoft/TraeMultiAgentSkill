@@ -12,6 +12,35 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from autonomous.smart_confirmation import ConfirmationDecision, ConfirmationResult, RiskLevel, SafeCommandResult
+
+
+def _agent_result(success=True):
+    """构造详细 adapter 结果；旧 bool patch 不会误触发真实 subagent。"""
+    return {
+        "success": success,
+        "output": "agent output" if success else "",
+        "error": "" if success else "dispatch failed",
+        "timed_out": False,
+    }
+
+
+def _safe_test_result(returncode=0, stdout="Ran 1 test in 0.01s\n\nOK\n", started=True):
+    """构造真实 SafeCommandResult 形状，不绕过 Verify 的计数判定。"""
+    confirmation = ConfirmationResult(
+        decision=ConfirmationDecision.AUTO,
+        reason="test",
+        risk_level=RiskLevel.LOW,
+        risk_score=0,
+    )
+    return SafeCommandResult(
+        started=started,
+        confirmation=confirmation,
+        returncode=returncode if started else None,
+        stdout=stdout,
+        stderr="",
+    )
+
 from autonomous.handlers.base import StageHandler, StageResult
 from autonomous.handlers.dev_handler import DevHandler
 from autonomous.handlers.fix_handler import ErrorCategory, FixHandler
@@ -226,7 +255,7 @@ class TestDevHandler(unittest.TestCase):
         h = DevHandler(dispatcher_adapter=None)
         ctx = _make_iter_ctx()
         # Mock _dispatch_via_claude_code 返回 False（失败）
-        with patch("dispatch.legacy._dispatch_via_claude_code", return_value=False):
+        with patch("dispatch.legacy._invoke_claude_code_detailed", return_value=_agent_result(False)):
             result = h.do_handle(ctx)
         self.assertEqual(result.kind, "retriable")
 
@@ -235,7 +264,7 @@ class TestDevHandler(unittest.TestCase):
         h = DevHandler(dispatcher_adapter=None)
         ctx = _make_iter_ctx(plan="实现功能 X")
         # Mock _dispatch_via_claude_code 返回 True（成功）
-        with patch("dispatch.legacy._dispatch_via_claude_code", return_value=True) as mock_dispatch:
+        with patch("dispatch.legacy._invoke_claude_code_detailed", return_value=_agent_result(True)) as mock_dispatch:
             result = h.do_handle(ctx)
 
         self.assertEqual(result.kind, "success")
@@ -246,7 +275,7 @@ class TestDevHandler(unittest.TestCase):
         """v2 修订：dispatch 返回 False → retriable。"""
         h = DevHandler(dispatcher_adapter=None)
         ctx = _make_iter_ctx()
-        with patch("dispatch.legacy._dispatch_via_claude_code", return_value=False):
+        with patch("dispatch.legacy._invoke_claude_code_detailed", return_value=_agent_result(False)):
             result = h.do_handle(ctx)
         self.assertEqual(result.kind, "retriable")
 
@@ -254,7 +283,7 @@ class TestDevHandler(unittest.TestCase):
         """v2 修订：_dispatch_via_claude_code 抛异常 → handle() 捕获为 fatal。"""
         h = DevHandler(dispatcher_adapter=None)
         ctx = _make_iter_ctx()
-        with patch("dispatch.legacy._dispatch_via_claude_code", side_effect=RuntimeError("致命错误")):
+        with patch("dispatch.legacy._invoke_claude_code_detailed", side_effect=RuntimeError("致命错误")):
             # 使用 handle()（基类方法）而非 do_handle()，handle() 会捕获异常
             result = h.handle(ctx)
         # 异常被 handle() 捕获为 fatal
@@ -272,7 +301,7 @@ class TestDevHandler(unittest.TestCase):
 
         h = DevHandler(dispatcher_adapter=None, auto_skill_loader=loader)
         ctx = _make_iter_ctx(plan="翻译文档")
-        with patch("dispatch.legacy._dispatch_via_claude_code", return_value=True) as mock_dispatch:
+        with patch("dispatch.legacy._invoke_claude_code_detailed", return_value=_agent_result(True)) as mock_dispatch:
             h.do_handle(ctx)
 
         # 验证 _dispatch_via_claude_code 被调用
@@ -296,24 +325,30 @@ class TestVerifyHandler(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def test_14_verify_no_test_command(self):
-        """v2 修订：无 test_command → 默认 success（仅做安全检查）。
-        需设置 agent_output 非空以避免空 diff 检测。"""
+    def test_14_verify_no_test_command_waits_without_explicit_approval(self):
+        """空测试命令默认 waiting(4)；显式 approve_no_tests 才可 N/A。"""
         h = VerifyHandler(test_command="", security_analyzer="builtin")
         ctx = _make_iter_ctx()
-        ctx.agent_output = "some output"  # 避免空 diff 检测
         result = h.do_handle(ctx)
-        # 没有 test 失败 + 没有安全问题 → success
+        self.assertEqual(result.kind, "waiting")
+        self.assertEqual(result.error_code, "approve_no_tests_required")
+
+        approved = VerifyHandler(
+            test_command="", security_analyzer="builtin",
+            approve_no_tests="用户确认该文档项目无需测试",
+        )
+        result = approved.do_handle(ctx)
         self.assertEqual(result.kind, "success")
+        self.assertEqual(result.artifacts["verification_status"], "not_applicable")
 
     def test_15_verify_builtin_security_detects_aws_key(self):
         """v2 修订：内置安全检查检测到 AWS key → fatal。
         需设置 agent_output 非空以避免空 diff 检测。"""
         h = VerifyHandler(
-            test_command="", security_analyzer="builtin", test_timeout_sec=10.0
+            test_command="", security_analyzer="builtin", test_timeout_sec=10.0,
+            approve_no_tests="测试安全扫描，批准无测试 N/A",
         )
         ctx = _make_iter_ctx()
-        ctx.agent_output = "some output"  # 避免空 diff 检测
         # 写入一个含 AWS key 的文件
         secret_file = ctx.worktree_path / "leaked.py"
         secret_file.write_text('AWS_KEY = "AKIAIOSFODNN7EXAMPLE"\n', encoding="utf-8")
@@ -325,7 +360,8 @@ class TestVerifyHandler(unittest.TestCase):
     def test_16_verify_security_ignores_git(self):
         """安全检查跳过 .git 目录。"""
         h = VerifyHandler(
-            test_command="", security_analyzer="builtin", test_timeout_sec=10.0
+            test_command="", security_analyzer="builtin", test_timeout_sec=10.0,
+            approve_no_tests="测试安全扫描，批准无测试 N/A",
         )
         ctx = _make_iter_ctx()
         git_dir = ctx.worktree_path / ".git"
@@ -337,18 +373,39 @@ class TestVerifyHandler(unittest.TestCase):
         # 不应有安全问题
         self.assertEqual(len(result.artifacts["security_issues"]), 0)
 
-    def test_17_verify_test_pass(self):
-        """测试通过 → success。"""
-        # 写一个会成功的简单测试命令
+    def test_17_verify_requires_real_test_summary_and_rc(self):
+        """echo PASS/0 测试不能通过；真实 rc=0 + Ran N + OK 才通过。"""
         h = VerifyHandler(
-            test_command="echo 'PASS'",
+            test_command="echo PASS",
             security_analyzer="builtin",
             test_timeout_sec=10.0,
         )
         ctx = _make_iter_ctx()
-        result = h.do_handle(ctx)
-        # echo 不会触发 fail/skip 解析
-        self.assertIn(result.kind, ("success", "retriable"))
+        with patch.object(h._smart_confirmation, "run_authorized",
+                          return_value=_safe_test_result(stdout="PASS\n")):
+            result = h.do_handle(ctx)
+        self.assertEqual(result.kind, "failed")
+        self.assertEqual(result.error_code, "test_summary_unparseable")
+
+        with patch.object(h._smart_confirmation, "run_authorized",
+                          return_value=_safe_test_result(
+                              stdout="Ran 0 tests in 0.01s\n\nOK\n")):
+            result = h.do_handle(ctx)
+        self.assertEqual(result.kind, "failed")
+        self.assertEqual(result.error_code, "zero_tests")
+
+        with patch.object(h._smart_confirmation, "run_authorized",
+                          return_value=_safe_test_result(
+                              returncode=1,
+                              stdout="Ran 1 test in 0.01s\n\nFAILED (failures=1)\n")):
+            result = h.do_handle(ctx)
+        self.assertEqual(result.kind, "retriable")
+        self.assertEqual(result.error_code, "test_returncode_nonzero")
+
+        with patch.object(h._smart_confirmation, "run_authorized",
+                          return_value=_safe_test_result()):
+            result = h.do_handle(ctx)
+        self.assertEqual(result.kind, "success")
 
     def test_18_verify_sensitive_patterns_loaded(self):
         """敏感模式列表被加载。"""
@@ -415,7 +472,7 @@ class TestFixHandler(unittest.TestCase):
                 "test_output_tail": "AssertionError: ... File \"x.py\", line 10",
             },
         )
-        with patch("dispatch.legacy._dispatch_via_claude_code", return_value=True) as mock_dispatch:
+        with patch("dispatch.legacy._invoke_claude_code_detailed", return_value=_agent_result(True)) as mock_dispatch:
             result = h.do_handle(ctx)
         self.assertEqual(result.kind, "success")
         mock_dispatch.assert_called_once()
@@ -432,7 +489,7 @@ class TestFixHandler(unittest.TestCase):
             },
         )
         # 第一次成功
-        with patch("dispatch.legacy._dispatch_via_claude_code", return_value=True):
+        with patch("dispatch.legacy._invoke_claude_code_detailed", return_value=_agent_result(True)):
             r1 = h.do_handle(ctx)
         # 第二次 → 达到上限
         r2 = h.do_handle(ctx)
@@ -451,7 +508,7 @@ class TestFixHandler(unittest.TestCase):
                 "test_output_tail": "FAIL",
             },
         )
-        with patch("dispatch.legacy._dispatch_via_claude_code", return_value=False):
+        with patch("dispatch.legacy._invoke_claude_code_detailed", return_value=_agent_result(False)):
             result = h.do_handle(ctx)
         self.assertEqual(result.kind, "retriable")
 

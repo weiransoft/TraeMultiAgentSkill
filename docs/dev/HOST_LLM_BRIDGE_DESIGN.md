@@ -244,6 +244,17 @@ class ClaudeCodeSubAgentAdapter:
         return self._invoke_via_host_llm(agent_type, task, context)
 ```
 
+### 3.2.1 Claude Code CLI 非交互执行协议（2026-12-05 实测修订）
+
+`ClaudeCodeSubAgentAdapter._invoke_via_claude_code` 与测试 `TC-AP-13~19` 已统一采用以下真实执行契约，禁止退回无 `-p` 的交互命令或把提示词拼进 shell：
+
+1. argv 为 `claude -p --output-format stream-json --verbose --no-session-persistence`，完整 prompt 仅经 stdin 传入，`shell=False`。
+2. 逐行解析 `stream-json`：`system/init` 提供 session/request_id，`result.result` 是唯一最终 Agent 文本，不能把 init/assistant 事件 JSON 原文交给生命周期解析。
+3. 进程在独立进程组启动。调用总超时默认 300 秒；leader 退出但后代仍持有 stdout/stderr 时，给 0.5 秒排空窗口，随后终止整个进程组。POSIX 使用 `killpg`，Windows 使用 `taskkill /F /T`。大 prompt 的 stdin 写入也在独立守护线程执行，不能绕过总超时。
+4. 首个 HTTP 401/403 `api_retry` 立即终止进程组并返回明确鉴权错误，不等待 CLI 的多轮指数退避。非零退出、`result.is_error=true`、缺失最终 result 均为失败；超时返回 `timed_out=true`。
+5. 上述 `-p/--print` 与 `stream-json` 已在 Claude CLI 2.1.195 验证可解析并进入 `/v1/messages`。当前环境 Provider 返回 401，因此只验证了鉴权失败快速收口；有效凭据下的模型成功响应仍需单独 smoke。
+6. `-p` 只改变非交互执行方式，**不是工具沙箱**。高保障场景仍须由宿主工具策略或额外 `--tools`/`--allowedTools`/`--disallowedTools` 限制外部 Agent 的 shell 与写文件能力。
+
 ### 3.3 修改 `autonomous/loop_controller.py` — 连续失败熔断
 
 在 `_should_stop` 方法中增加连续 retriable 熔断逻辑（架构师审查 P4.1）：

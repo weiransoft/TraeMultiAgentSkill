@@ -274,40 +274,53 @@ class TestDocCodeConsistencyChecker(unittest.TestCase):
         connected = [r for r in results if r.status == "connected"]
         self.assertGreaterEqual(len(connected), 1)
 
-    def test_t7_test_correctness_all_pass(self):
-        """T7: 测试正确性：全部通过。"""
-        # 创建一个简单的测试脚本
+    def test_t7_test_correctness_consumes_verify_result_without_subprocess(self):
+        """T7: D3 使用 Verify 提供的真实计数，不再自行执行 test_command。"""
+        marker = self.project_root / "must-not-run.txt"
         test_script = self.project_root / "run_tests.py"
-        test_script.write_text(textwrap.dedent("""\
-            print("1 passed")
-            print("0 failed")
-            print("All tests passed")
-            """), encoding="utf-8")
+        test_script.write_text(
+            f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n",
+            encoding="utf-8",
+        )
         checker = DocCodeConsistencyChecker(
             project_root=self.project_root,
             doc_paths={"prd": self.prd_path, "architecture": self.arch_path},
             test_command=f"python3 {test_script}",
+            test_evidence={
+                "status": "passed",
+                "returncode": 0,
+                "passed": 3,
+                "failed": 0,
+                "skipped": 0,
+                "total": 3,
+                "output_tail": "Ran 3 tests\nOK",
+            },
         )
         result = checker.check_test_correctness()
-        # 应该有通过的测试
-        self.assertGreater(result.passed, 0)
+        self.assertEqual(result.passed, 3)
+        self.assertEqual(result.status, "passed")
+        self.assertEqual(result.returncode, 0)
+        self.assertFalse(marker.exists())
 
     def test_t8_test_correctness_with_failure(self):
-        """T8: 测试正确性：有失败。"""
-        # 创建一个会输出失败信息的测试脚本
-        test_script = self.project_root / "run_tests.py"
-        test_script.write_text(textwrap.dedent("""\
-            print("1 passed")
-            print("1 failed")
-            print("FAILED test_something")
-            """), encoding="utf-8")
+        """T8: Verify 的失败证据原样进入 D3，不重新执行测试。"""
         checker = DocCodeConsistencyChecker(
             project_root=self.project_root,
             doc_paths={"prd": self.prd_path, "architecture": self.arch_path},
-            test_command=f"python3 {test_script}",
+            test_command="python3 -c 'should not run'",
+            test_evidence={
+                "status": "failed",
+                "returncode": 1,
+                "passed": 1,
+                "failed": 1,
+                "skipped": 0,
+                "total": 2,
+                "output_tail": "1 failed",
+            },
         )
         result = checker.check_test_correctness()
         self.assertGreater(result.failed, 0)
+        self.assertEqual(result.status, "failed")
 
     def test_t11_report_generation_passed(self):
         """T11: 报告生成：通过场景。"""
@@ -334,6 +347,15 @@ class TestDocCodeConsistencyChecker(unittest.TestCase):
             project_root=self.project_root,
             doc_paths={"prd": self.prd_path, "architecture": self.arch_path},
             test_command=f"python3 {test_script}",
+            test_evidence={
+                "status": "passed",
+                "returncode": 0,
+                "passed": 2,
+                "failed": 0,
+                "skipped": 0,
+                "total": 2,
+                "output_tail": "2 passed, 0 failed",
+            },
         )
         report = checker.check_all()
         report_md = checker.generate_report(report)

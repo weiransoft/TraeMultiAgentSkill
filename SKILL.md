@@ -411,6 +411,8 @@ python3 scripts/host_llm_bridge.py write-response <request_id> \
 | `CLAUDE_CODE_ENV` 或 `ANTHROPIC_ENV` | `claude_code` | claude CLI subprocess |
 | 无 | `unknown` | `_fallback_no_subagent`（诚实降级） |
 
+Claude Code CLI 使用 `claude -p --output-format stream-json --verbose --no-session-persistence` 非交互执行，prompt 仅经 stdin 传入；适配器提取最终 `result` 文本，并在首个 401/403 鉴权重试、超时或非零退出时真实失败。`-p` 不是工具沙箱，外部 Agent 的 shell/写权限仍需宿主白名单或沙箱约束。有效 Provider 凭据下的模型成功响应尚未在本机验证。
+
 ### 设计文档
 
 详细设计见 `docs/dev/HOST_LLM_BRIDGE_DESIGN.md`。
@@ -430,13 +432,30 @@ python3 scripts/trae_agent_dispatch_v2.py \
     --task "启动新项目" \
     --consensus true
 ```
-### 完整项目流程
+### 完整项目流程（Engineering Fusion 最小真实纵切片）
+
 ```bash
-# 启动完整项目（自动执行 7 个阶段）
+# 八阶段真实 gateway 执行；默认不 stage、不 commit、不 push。
+# 脏工作区或非 Git 目录默认在开发前拒绝，避免卷入/覆盖用户修改。
 python3 scripts/trae_agent_dispatch_v2.py \
-    --task "启动项目：安全浏览器广告拦截功能" \
-    --project-full-lifecycle
+    --project-root /path/to/project \
+    --task "实现并验证一个明确功能" \
+    --project-full-lifecycle \
+    --spec-doc docs/SPEC.md \
+    --standards-doc docs/spec/CONSTITUTION.md \
+    --test-command "python3 -m unittest discover -s tests -p 'test_*.py'"
+
+# 等待用户补充信息后，使用同一 run_id 恢复；无需重复 --task。
+# 答案写入 <run_dir>/answers.json；命令/风险审批写入 approvals.json。
+python3 scripts/trae_agent_dispatch_v2.py \
+    --project-root /path/to/project \
+    --project-full-lifecycle \
+    --lifecycle-resume r-xxxxxxxxxxxx
 ```
+
+退出码：`0` 完成、`1` 执行/测试/评审失败、`2` 参数或 Git 预检错误、`4` 等待用户信息/审批、`130` 中断。显式 `--allow-dirty` 会保存基线并保护既有用户路径；`--allow-non-git` 仅提供声明路径归因，不能发现未声明写入。`--auto-commit` 只在已实现精确路径提交的 Ralph 路径可用；八阶段与 Loop Engineering 的提交能力尚未等价接通，不能假定该 flag 已完成提交。
+
+**安全边界**：Python 直接启动的测试/扫描命令经过命令授权与 argv 执行；外部 Agent 自带 shell 尚未被宿主工具白名单或沙箱强制隔离，因此本模式不得被描述为“无人值守恶意 Agent 安全”。证据 HMAC 可发现无密钥篡改，但密钥与 run 证据同用户可读，不能抵御同时读取两者的进程。完整 AC 状态与限制见 `docs/dev/ENGINEERING_FUSION_ACCEPTANCE_REPORT.md`。
 ### AI 增强模式 (v2.1 新增)
 ```bash
 # 使用 AI 语义匹配（默认）

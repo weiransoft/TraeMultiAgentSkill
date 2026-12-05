@@ -27,6 +27,7 @@ class LoopGoalPlugin(GoalCommandPlugin):
             "multi-goal",
             "autonomous",
             "loop-engineering",
+            "project-full-lifecycle",
         }
 
     @property

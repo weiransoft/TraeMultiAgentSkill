@@ -14,11 +14,11 @@
         --test-command "python3 -m pytest -v"
 
 行为说明：
-- 阶段 1-5（规划阶段）：如果对应文档已存在，标记为成功；否则失败
-- 阶段 6（开发）：假设代码已就绪，直接标记为成功（实际开发由独立开发者角色完成）
-- 阶段 7（测试验证）：执行 test_command，解析结果
-- 阶段 8（文档对照审查）：调用 ReviewHandler 执行六大维度检查
+- 默认：LifecycleStageExecutor 真实调用 agent，阶段 7 经命令门禁执行测试，
+  阶段 8 构建真实 review bundle 并执行 Spec/Standards 两次独立评审。
+- --legacy-doc-executor：仅用于显式兼容旧“文档存在即成功/开发直接成功”行为。
 - 审查失败 → RollbackStrategy 决定回退阶段 → 下一次迭代
+- 退出码：0=成功，1=失败/迭代上限，2=预检，4=等待用户信息/批准。
 """
 from __future__ import annotations
 
@@ -50,15 +50,11 @@ from autonomous.loop_controller import IterationContext, StageKind
 
 
 class DefaultStageExecutor:
-    """默认阶段执行器。
+    """仅 ``--legacy-doc-executor`` 使用的旧兼容执行器。
 
-    为八阶段工作流的每个阶段提供真实的执行逻辑：
-    - 阶段 1-5（规划阶段）：检查对应文档是否存在，存在则成功
-    - 阶段 6（开发）：假设代码已就绪，直接成功
-    - 阶段 7（测试验证）：执行测试命令，解析结果
-    - 阶段 8（文档对照审查）：调用 ReviewHandler
-
-    用户可通过 --stage-executor plugin 替换为自定义实现。
+    生产默认是 LifecycleStageExecutor，不会实例化本类。这里的文档 exists
+    即成功和开发直接成功仅为旧控制器测试/显式兼容保留，不代表真实 agent
+    产出、任务完成或工程验证。
     """
 
     def __init__(
@@ -284,10 +280,10 @@ class DefaultStageExecutor:
             worktree_path=Path(project_root),
             objective="文档对照代码审查",
             verify_artifacts={
-                "prd_path": str(self._doc_paths.get("prd", "")),
-                "architecture_path": str(self._doc_paths.get("architecture", "")),
-                "spec_path": str(self._doc_paths.get("spec", "")),
-                "test_plan_path": str(self._doc_paths.get("test_plan", "")),
+                "prd_path": str(self._doc_paths.get("prd", "")) if self._doc_paths.get("prd") else "",
+                "architecture_path": str(self._doc_paths.get("architecture", "")) if self._doc_paths.get("architecture") else "",
+                "spec_path": str(self._doc_paths.get("spec", "")) if self._doc_paths.get("spec") else "",
+                "test_plan_path": str(self._doc_paths.get("test_plan", "")) if self._doc_paths.get("test_plan") else "",
                 "test_command": self._test_command,
                 **accumulated,
             },
@@ -432,9 +428,29 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--test-command",
-        default="python3 -m pytest -v 2>&1 || python3 -m unittest discover -s tests -p 'test_*.py' 2>&1",
-        help="测试执行命令",
+        "--lifecycle-test-command",
+        dest="test_command",
+        default="python3 -m unittest discover -s tests -p 'test_*.py'",
+        help="测试执行命令（默认真实 unittest discovery；0 测试默认等待批准）",
     )
+    parser.add_argument("--spec-doc", default="", help="Spec 轴文档（相对 project_root）")
+    parser.add_argument("--standards-doc", default="", help="Standards 轴文档")
+    parser.add_argument("--spec-na-reason", default="", help="显式 Spec N/A 理由")
+    parser.add_argument("--standards-na-reason", default="", help="显式 Standards N/A 理由")
+    parser.add_argument("--approve-no-tests", default="", help="显式无测试 N/A 批准理由")
+    parser.add_argument("--task", default="", help="生命周期 objective")
+    parser.add_argument("--task-file", default="", help="包含 objective 的任务文件")
+    parser.add_argument("--tasklist-id", default="", help="复用指定任务清单")
+    parser.add_argument("--tasklist-file", default="", help="导入既有 TaskList JSON")
+    parser.add_argument("--tasklist-store", default=".gnhf/tasklists")
+    parser.add_argument("--run-dir", "--lifecycle-run-dir", dest="run_dir", default=".gnhf/runs")
+    parser.add_argument("--run-id", default="", help="复用指定 run_id（最小同 run 续跑）")
+    parser.add_argument("--allow-dirty", action="store_true", help="允许已有脏工作区")
+    parser.add_argument("--allow-non-git", action="store_true", help="允许非 Git 项目")
+    parser.add_argument("--approval-file", default="", help="显式命令审批 JSON")
+    parser.add_argument("--claim-lease-seconds", type=int, default=1800)
+    parser.add_argument("--task-max-attempts", type=int, default=3)
+    parser.add_argument("--legacy-doc-executor", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--verbose",
         action="store_true",
@@ -450,22 +466,46 @@ def main() -> int:
         int: 退出码（0=成功；1=审查未通过；2=参数错误）
     """
     args = parse_args()
-    project_root = Path(args.project_root).resolve()
+    project_root = Path(args.project_root).expanduser().resolve()
 
     if not project_root.exists():
         print(f"错误：项目根目录不存在: {project_root}", file=sys.stderr)
         return 2
 
-    # 构造文档路径字典
+    if not args.legacy_doc_executor:
+        # Reuse the exact plugin implementation for preflight, run_id/evidence,
+        # task manager, lifecycle executor and exit persistence.
+        from dispatcher.plugin_context import PluginContext
+        from plugins.project_lifecycle import ProjectLifecyclePlugin
+
+        ctx = PluginContext(
+            project_root=project_root,
+            log=lambda message, level="INFO": print(f"[{level}] {message}"),
+            verbose=args.verbose,
+            dry_run=False,
+        )
+        args.project_full_lifecycle = True
+        args.lifecycle_max_iterations = args.max_iterations
+        args.lifecycle_run_dir = args.run_dir
+        args.auto_resume = args.run_id or None
+        args.resume_run_id = args.run_id or ""
+        plugin = ProjectLifecyclePlugin()
+        plugin.execute(args, ctx)
+        return int(ctx.extra.get("exit_code", 1))
+
+    # Explicit legacy compatibility only. Relative paths are anchored at root.
+    from engineering.lifecycle import resolve_input_path
+
     doc_paths: Dict[str, Path] = {}
-    if args.prd_path:
-        doc_paths["prd"] = Path(args.prd_path)
-    if args.architecture_path:
-        doc_paths["architecture"] = Path(args.architecture_path)
-    if args.spec_path:
-        doc_paths["spec"] = Path(args.spec_path)
-    if args.test_plan_path:
-        doc_paths["test_plan"] = Path(args.test_plan_path)
+    for key, value in (
+        ("prd", args.prd_path),
+        ("architecture", args.architecture_path),
+        ("spec", args.spec_path or args.spec_doc),
+        ("test_plan", args.test_plan_path),
+    ):
+        path = resolve_input_path(project_root, value)
+        if path is not None:
+            doc_paths[key] = path
 
     # 日志回调
     def log_fn(level: str, message: str) -> None:

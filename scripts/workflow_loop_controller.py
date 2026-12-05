@@ -159,6 +159,12 @@ class StageExecutionResult:
     artifacts: Dict[str, Any] = field(default_factory=dict)
     error: str = ""
     duration_sec: float = 0.0
+    # Engineering Fusion 扩展：status 是阶段机器状态；needs_info 非空或
+    # status=needs_info/waiting_for_user 时，控制器立即暂停且不得回退。
+    status: str = ""
+    needs_info: List[Any] = field(default_factory=list)
+    review_status: str = ""
+    evidence_ids: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -296,6 +302,12 @@ class WorkflowLoopController:
         doc_paths: Optional[Dict[str, Path]] = None,
         test_command: str = "",
         log: Optional[Callable[[str, str], None]] = None,
+        run_id: str = "",
+        run_state: Any = None,
+        tasklist_manager: Any = None,
+        evidence_store: Any = None,
+        exit_callback: Optional[Callable[[int, "WorkflowRunResult"], None]] = None,
+        extra_context: Optional[Dict[str, Any]] = None,
     ):
         """构造工作流循环控制器。
 
@@ -309,6 +321,10 @@ class WorkflowLoopController:
             doc_paths: 文档路径字典
             test_command: 测试命令
             log: 日志回调 (level, message)
+            run_id/run_state/tasklist_manager/evidence_store: 可选统一运行依赖，
+                只注入 context，不改变旧自定义 executor 的调用签名。
+            exit_callback: 最终退出前的可选回调 (exit_code, result)。
+            extra_context: 插件特定的只读/共享上下文。
         """
         self._project_root = Path(project_root).resolve()
         self._stage_executor = stage_executor
@@ -317,11 +333,32 @@ class WorkflowLoopController:
         self._doc_paths = doc_paths or {}
         self._test_command = test_command
         self._log = log or (lambda level, msg: None)
+        self._run_id = str(run_id or getattr(evidence_store, "run_id", "") or "")
+        self._run_state = run_state
+        self._tasklist_manager = tasklist_manager
+        self._evidence_store = evidence_store
+        self._exit_callback = exit_callback
+        self._extra_context = dict(extra_context or {})
 
         # 迭代历史
         self._iterations: List[WorkflowIterationRecord] = []
         # 累计上下文（跨迭代传递）
         self._accumulated_artifacts: Dict[str, Any] = {}
+        self._waiting_info: List[Any] = []
+        self._terminal_error = ""
+        self._stopped_waiting = False
+        self._stopped_failure = False
+        self._reached_iteration_limit = False
+        self._resume_stage: Optional[WorkflowStage] = None
+        if self._run_state is not None:
+            raw_stage = str(getattr(self._run_state.state, "workflow_stage", "") or "")
+            if raw_stage:
+                try:
+                    candidate = WorkflowStage(raw_stage)
+                    if candidate in self._stage_order:
+                        self._resume_stage = candidate
+                except ValueError:
+                    self._log("WARN", f"忽略未知持久化 workflow_stage: {raw_stage}")
 
     def run(self) -> "WorkflowRunResult":
         """执行八阶段工作流循环。
@@ -351,17 +388,31 @@ class WorkflowLoopController:
             # 记录本次迭代
             self._iterations.append(iteration_record)
 
+            # needs_info/waiting 是暂停而不是失败或审查回退；审查执行级
+            # fatal 也不能伪造 gaps 后继续回退。普通阶段失败由 rollback_to
+            # 决定下一轮起点，直到迭代上限。
+            if self._stopped_waiting or self._stopped_failure:
+                break
+
             # 如果审查通过，退出循环
             if overall_success:
                 break
 
             # 如果是最后一次迭代仍未通过，退出
             if iter_idx == self._max_iterations:
+                self._reached_iteration_limit = True
                 self._log("WARN", f"达到最大迭代次数 {self._max_iterations}，工作流终止")
                 break
 
-        # 构建最终结果
-        return self._build_run_result(overall_success)
+        # 构建最终结果并交给可选 exit callback；返回值仍是结果对象，保持
+        # 旧调用方使用 overall_success 的兼容性。
+        result = self._build_run_result(overall_success)
+        if self._exit_callback is not None:
+            try:
+                self._exit_callback(result.exit_code, result)
+            except Exception as exc:
+                self._log("WARN", f"exit_callback 失败: {exc}")
+        return result
 
     def _calculate_start_stage_idx(self, iter_idx: int) -> int:
         """计算本次迭代的起始阶段索引。
@@ -377,6 +428,10 @@ class WorkflowLoopController:
             int: 起始阶段在 _stage_order 中的索引
         """
         if iter_idx == 1:
+            if self._resume_stage is not None:
+                stage = self._resume_stage
+                self._resume_stage = None
+                return self._stage_order.index(stage)
             return 0
 
         prev_rollback = self._iterations[-1].rollback_to
@@ -414,13 +469,56 @@ class WorkflowLoopController:
             # 执行单个阶段
             result = self._execute_single_stage(stage, iter_idx, iteration_record)
             iteration_record.stages.append(result)
+            self._record_workflow_stage(stage, result, iter_idx)
 
             # 更新累计上下文
             self._accumulated_artifacts.update(result.artifacts)
 
-            # 如果阶段失败且不是审查阶段，终止本次迭代
+            waiting = bool(result.needs_info) or str(result.status or "").lower() in (
+                "needs_info",
+                "waiting_for_user",
+            ) or str(result.review_status or "").lower() == "waiting_for_user"
+            if waiting:
+                self._stopped_waiting = True
+                self._waiting_info = list(result.needs_info or []) or [result.summary]
+                if self._run_state is not None and hasattr(self._run_state, "mark_waiting_for_user"):
+                    try:
+                        self._run_state.mark_waiting_for_user(
+                            result.summary,
+                            needs_info=[
+                                item if isinstance(item, dict) else {"question": str(item)}
+                                for item in self._waiting_info
+                            ],
+                        )
+                    except Exception as exc:
+                        self._log("WARN", f"RunState waiting 持久化失败: {exc}")
+                iteration_record.rollback_to = None
+                self._log("WARN", f"  阶段 {stage.stage_number} 等待用户: {result.summary}")
+                break
+
+            # 如果阶段失败且不是审查阶段，终止本次迭代。失败阶段作为下一轮
+            # rollback 起点：D3 测试失败回阶段 7，其余回阶段 6。
             if not result.success and stage != WorkflowStage.DOC_CODE_REVIEW:
                 self._log("WARN", f"  阶段 {stage.stage_number} 失败: {result.error}")
+                if stage == WorkflowStage.TEST_VERIFICATION:
+                    # Run-level test failure must reopen/fix code, not merely
+                    # execute the same test command again.
+                    iteration_record.rollback_to = WorkflowStage.DEVELOPMENT
+                elif stage.stage_number >= WorkflowStage.DEVELOPMENT.stage_number:
+                    iteration_record.rollback_to = WorkflowStage.DEVELOPMENT
+                else:
+                    self._stopped_failure = True
+                self._terminal_error = result.error or result.summary
+                break
+
+            # 审查服务/协议异常是不可验证的执行失败，不能走普通 gaps 回退。
+            if (
+                stage == WorkflowStage.DOC_CODE_REVIEW
+                and not result.success
+                and str(result.review_status or "") not in ("failed", "unverifiable")
+            ):
+                self._stopped_failure = True
+                self._terminal_error = result.error or result.summary
                 break
 
             # 如果是审查阶段，处理审查结果
@@ -428,6 +526,15 @@ class WorkflowLoopController:
                 review_passed = self._handle_review_result(result, iteration_record)
                 if review_passed:
                     break  # 审查通过，退出阶段循环
+                if not result.success and str(result.review_status or "") == "unverifiable":
+                    self._stopped_failure = True
+                    self._terminal_error = result.error or result.summary
+                    break
+                if result.artifacts.get("stop_after_failed_review"):
+                    self._stopped_failure = True
+                    self._reached_iteration_limit = True
+                    self._terminal_error = "达到审查修复轮次上限：%s" % result.summary
+                    break
 
         return review_passed
 
@@ -458,7 +565,12 @@ class WorkflowLoopController:
             "doc_paths": self._doc_paths,
             "test_command": self._test_command,
             "project_root": self._project_root,
+            "run_id": self._run_id,
+            "run_state": self._run_state,
+            "tasklist_manager": self._tasklist_manager,
+            "evidence_store": self._evidence_store,
         }
+        exec_context.update(self._extra_context)
 
         # 执行阶段（捕获异常，避免单阶段异常导致整个循环崩溃）
         try:
@@ -469,7 +581,56 @@ class WorkflowLoopController:
                 success=False,
                 summary=f"阶段执行异常: {type(e).__name__}: {e}",
                 error=str(e),
+                status="failed",
             )
+
+    def _record_workflow_stage(
+        self, stage: WorkflowStage, result: StageExecutionResult, iter_idx: int
+    ) -> None:
+        """Persist a run-scoped stage transition when EvidenceStore is injected.
+
+        Legacy controllers without a store remain unchanged. Audit persistence
+        failure is logged but cannot fabricate a successful stage; the final
+        workflow-result write is separately authoritative for the CLI report.
+        """
+        task_id = str(result.artifacts.get("task_id") or "")
+        attempt_id = str(result.artifacts.get("attempt_id") or "")
+        if self._run_state is not None and hasattr(self._run_state, "mark_workflow_stage"):
+            try:
+                self._run_state.mark_workflow_stage(
+                    stage.value,
+                    iter_index=iter_idx,
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    review_round=iter_idx if stage == WorkflowStage.DOC_CODE_REVIEW else 0,
+                    status="waiting_for_user" if result.status == "needs_info" else "running",
+                )
+            except Exception as exc:
+                self._log("WARN", f"RunState workflow_stage 持久化失败: {exc}")
+        store = self._evidence_store
+        if store is None or not hasattr(store, "write_json"):
+            return
+        try:
+            store.write_json(
+                "workflow-stage-%03d-%02d.json" % (iter_idx, stage.stage_number),
+                {
+                    "run_id": self._run_id or store.run_id,
+                    "iteration_index": iter_idx,
+                    "stage": stage.value,
+                    "stage_number": stage.stage_number,
+                    "success": result.success,
+                    "status": result.status,
+                    "review_status": result.review_status,
+                    "needs_info": result.needs_info,
+                    "task_id": task_id,
+                    "attempt_id": attempt_id,
+                    "evidence_ids": result.evidence_ids,
+                    "summary": result.summary,
+                    "error": result.error,
+                },
+            )
+        except Exception as exc:
+            self._log("WARN", f"workflow_stage 审计写入失败: {exc}")
 
     def _handle_review_result(
         self,
@@ -526,14 +687,31 @@ class WorkflowLoopController:
         Returns:
             WorkflowRunResult: 工作流执行结果
         """
+        if overall_success:
+            final_status, exit_code = "completed", 0
+        elif self._stopped_waiting:
+            final_status, exit_code = "waiting_for_user", 4
+        else:
+            final_status, exit_code = "failed", 1
+        final_gaps = []
+        for iteration in reversed(self._iterations):
+            if iteration.gaps:
+                final_gaps = iteration.gaps
+                break
         return WorkflowRunResult(
             project_name=self._project_root.name,
             iterations=list(self._iterations),
             overall_success=overall_success,
             total_iterations=len(self._iterations),
             max_iterations=self._max_iterations,
-            final_gaps=self._iterations[-1].gaps if self._iterations else [],
+            final_gaps=final_gaps,
             accumulated_artifacts=dict(self._accumulated_artifacts),
+            final_status=final_status,
+            exit_code=exit_code,
+            needs_info=list(self._waiting_info),
+            run_id=self._run_id,
+            error=self._terminal_error,
+            reached_iteration_limit=self._reached_iteration_limit,
         )
 
     @property
@@ -568,6 +746,12 @@ class WorkflowRunResult:
     max_iterations: int = 3
     final_gaps: List[GapItem] = field(default_factory=list)
     accumulated_artifacts: Dict[str, Any] = field(default_factory=dict)
+    final_status: str = "failed"
+    exit_code: int = 1
+    needs_info: List[Any] = field(default_factory=list)
+    run_id: str = ""
+    error: str = ""
+    reached_iteration_limit: bool = False
 
     def summary(self) -> str:
         """生成执行结果摘要文本。

@@ -90,7 +90,7 @@ class TestRunStatePersist(unittest.TestCase):
         data = json.loads(content)
         self.assertIn("schema_version", data)
         self.assertIn("state", data)
-        self.assertEqual(data["schema_version"], 1)
+        self.assertEqual(data["schema_version"], 2)
 
 
 class TestRunStateRecordIteration(unittest.TestCase):

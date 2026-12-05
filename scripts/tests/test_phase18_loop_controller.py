@@ -244,8 +244,8 @@ class TestRalphLoopControllerRun(unittest.TestCase):
             h.handle.return_value = StageResult(kind="retriable", summary="err")
         rc = controller.run()
         # 达到 consecutive_failure_abort 阈值
-        self.assertEqual(rc, 2)
-        self.assertEqual(controller._run_state.state.status, "aborted")
+        self.assertEqual(rc, 1)
+        self.assertEqual(controller._run_state.state.status, "failed")
 
     def test_10_run_fatal_stage_aborts(self):
         """fatal stage → 立即 abort。"""
@@ -255,7 +255,7 @@ class TestRalphLoopControllerRun(unittest.TestCase):
             kind="fatal", summary="plan 失败"
         )
         rc = controller.run()
-        self.assertIn(rc, (0, 2))  # 取决于何时检测
+        self.assertEqual(rc, 1)
 
     def test_11_run_stop_when_matched(self):
         """命中 stop_when 关键词 → 停止。"""

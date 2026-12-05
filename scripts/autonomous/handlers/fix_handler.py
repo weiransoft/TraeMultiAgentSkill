@@ -137,8 +137,21 @@ class FixHandler(StageHandler):
                 summary=f"iter {iter_key} 连续 fix 失败 {attempts} 次，已达上限",
             )
 
-        # 5. 构造 fix_task（含"只改必要的"修复约束）
-        fix_task = f"修复以下错误：\n\n"
+        # 5. 构造 fix_task（含票据验收标准与"只改必要的"修复约束）
+        fix_task = "修复以下错误，同时必须满足票据验收标准，不能只让测试变绿：\n"
+        acceptance = list(getattr(iter_ctx, "acceptance_criteria", []) or [])
+        requirements = list(getattr(iter_ctx, "requirement_ids", []) or [])
+        if acceptance or requirements:
+            fix_task += "\n## 票据合同\n"
+            if requirements:
+                fix_task += "- requirement_ids: " + ", ".join(requirements) + "\n"
+            for criterion in acceptance:
+                fix_task += f"- 验收标准: {criterion}\n"
+        fix_task += "\n## 验证失败输出\n"
+        fix_task += f"- returncode: {verify_artifacts.get('test_returncode')}\n"
+        fix_task += f"- verification_status: {verify_artifacts.get('verification_status')}\n"
+        fix_task += f"- test_results: {test_results}\n"
+        fix_task += "```\n" + test_output[-12000:] + "\n```\n\n"
         for cat in categories:
             fix_task += f"- [{cat.kind}] {cat.message}\n"
             if cat.file_hint:
@@ -152,10 +165,7 @@ class FixHandler(StageHandler):
         fix_task += "- 不要顺手重构无关代码\n"
         fix_task += "- 修复后标记：`# ponytail: fix-only, no refactor`\n"
 
-        # 6. 【修复】直接调用 _dispatch_via_claude_code（绕过递归）
-        #    延迟导入避免循环依赖
-        from dispatch.legacy import _dispatch_via_claude_code
-
+        # 6. 通过 legacy 详细结果 API 调用，绕过 autonomous plugin 递归。
         # 7. 构造 context（Ponytail 决策梯注入点）
         ponytail_prompt = ""
         if self._ponytail_engine is not None:
@@ -165,8 +175,9 @@ class FixHandler(StageHandler):
             )
 
         context = {
-            "task_id": iter_ctx.run_id,
-            "project_root": str(self._project_root),
+            "run_id": iter_ctx.run_id,
+            "task_id": iter_ctx.task_id or iter_ctx.run_id,
+            "project_root": str(iter_ctx.project_root),
             "timestamp": datetime.now().isoformat(),
             "iter_index": iter_ctx.iter_index,
             "karpathy_principles": {
@@ -190,30 +201,102 @@ class FixHandler(StageHandler):
             ],
         }
 
-        # 8. 调用 _dispatch_via_claude_code（真正的 prompt 注入点）
-        success = _dispatch_via_claude_code(
+        # 8. 调用详细 adapter API，保留 output/error/timed_out 与证据。
+        import dispatch.legacy as legacy_dispatch
+
+        _invoke_claude_code_detailed = legacy_dispatch._invoke_claude_code_detailed
+
+        task_id = iter_ctx.task_id or iter_ctx.run_id
+        extra_context = {
+            "run_id": iter_ctx.run_id,
+            "task_id": task_id,
+            "attempt_id": iter_ctx.attempt_id,
+            "tasklist_id": iter_ctx.tasklist_id,
+            "ticket_id": task_id if iter_ctx.tasklist_id else "",
+            "execution_id": "" if iter_ctx.tasklist_id else task_id,
+            "is_ticket_id": bool(iter_ctx.tasklist_id),
+            "iter_index": iter_ctx.iter_index,
+            "project_root": str(iter_ctx.project_root),
+            "objective": iter_ctx.objective,
+            "plan": iter_ctx.current_plan,
+            "requirement_ids": list(getattr(iter_ctx, "requirement_ids", []) or []),
+            "acceptance_criteria": list(getattr(iter_ctx, "acceptance_criteria", []) or []),
+            "spec_refs": list(getattr(iter_ctx, "spec_refs", []) or []),
+            "previous_evidence_ids": list(getattr(iter_ctx, "previous_evidence_ids", []) or []),
+            "verify_failures": {
+                "returncode": verify_artifacts.get("test_returncode"),
+                "verification_status": verify_artifacts.get("verification_status"),
+                "test_results": test_results,
+                "output_tail": test_output[-12000:],
+                "categories": [c.__dict__ for c in categories],
+            },
+            "failure_fingerprint": (iter_ctx.failure_fingerprints or [""])[-1],
+            "allowed_paths": list(iter_ctx.allowed_paths or []),
+            "protected_paths": list(iter_ctx.protected_paths or []),
+            "no_commit": True,
+            "no_push": True,
+        }
+        result = _invoke_claude_code_detailed(
             agent_type="solo_coder",
             task=fix_task,
-            task_id=iter_ctx.run_id,
-            project_root=str(self._project_root),
+            task_id=task_id,
+            project_root=str(iter_ctx.project_root),
             progress={},
+            ponytail_prompt=ponytail_prompt,
+            extra_context=extra_context,
         )
+        success = bool(result.get("success"))
+        output = str(result.get("output", "") or "")
+        error = str(result.get("error", "") or "")
+        lease_checker = getattr(iter_ctx, "lease_checker", None)
+        tasklist_id = getattr(iter_ctx, "tasklist_id", "")
+        if success and isinstance(tasklist_id, str) and tasklist_id and callable(lease_checker):
+            lease_error = lease_checker()
+            if lease_error:
+                success = False
+                error = f"lease_lost after fix call: {lease_error}"
+        iter_ctx.agent_output = output
+        evidence_record = None
+        store = getattr(iter_ctx, "evidence_store", None)
+        if store is not None:
+            from engineering.contracts import AgentCallResult
+
+            evidence_record = store.append_agent_result(
+                AgentCallResult.from_adapter(result),
+                stage="fix",
+                kind="agent-fix",
+                task_id=task_id,
+                attempt_id=iter_ctx.attempt_id,
+                iter_index=iter_ctx.iter_index,
+                tasklist_id=iter_ctx.tasklist_id,
+                summary=fix_task[:300],
+                metadata={"failure_fingerprint": extra_context["failure_fingerprint"]},
+            )
 
         self._fix_attempts_per_iter[iter_key] = attempts + 1
+        evidence_ids = [evidence_record.evidence_id] if evidence_record else []
         if success:
             return StageResult(
                 kind="success",
-                summary=f"fix 执行成功（attempt={attempts + 1}，_dispatch_via_claude_code）",
+                summary=f"fix 执行成功（attempt={attempts + 1}，_invoke_claude_code_detailed）",
                 artifacts={
                     "fix_attempts": attempts + 1,
                     "categories_addressed": len(categories),
                     "ponytail_injected": bool(ponytail_prompt),
+                    "output": output,
+                    "evidence_ids": evidence_ids,
                 },
             )
         return StageResult(
             kind="retriable",
-            summary=f"fix 执行失败（attempt={attempts + 1}）：_dispatch_via_claude_code 返回 False",
-            artifacts={"fix_attempts": attempts + 1},
+            summary=f"fix 执行失败（attempt={attempts + 1}）：{error or 'adapter success=False'}",
+            error=error,
+            artifacts={
+                "fix_attempts": attempts + 1,
+                "output": output,
+                "timed_out": bool(result.get("timed_out")),
+                "evidence_ids": evidence_ids,
+            },
         )
 
     @staticmethod

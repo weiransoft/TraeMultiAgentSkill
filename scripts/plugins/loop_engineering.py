@@ -60,6 +60,7 @@ class LoopEngineeringPlugin(GoalCommandPlugin):
             "goal-resume",
             "multi-goal",
             "loop",
+            "project-full-lifecycle",
         }
 
     @property
@@ -93,6 +94,7 @@ class LoopEngineeringPlugin(GoalCommandPlugin):
                 "❌ loop-engineering 模式必须提供 --task 或 --task-file",
                 "ERROR",
             )
+            ctx.extra["exit_code"] = 2
             return False
 
         # 3. 构建 LoopEngineeringConfig
@@ -100,6 +102,7 @@ class LoopEngineeringPlugin(GoalCommandPlugin):
             config = build_loop_config(args, project_root=ctx.project_root)
         except Exception as exc:
             ctx.log(f"❌ 构建 LoopEngineeringConfig 失败: {exc}", "ERROR")
+            ctx.extra["exit_code"] = 2
             return False
 
         # 4. 创建 run_dir
@@ -109,6 +112,7 @@ class LoopEngineeringPlugin(GoalCommandPlugin):
             run_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             ctx.log(f"❌ 创建 run_dir 失败: {exc}", "ERROR")
+            ctx.extra["exit_code"] = 2
             return False
 
         # 5. 实例化持久化与反馈组件
@@ -151,7 +155,8 @@ class LoopEngineeringPlugin(GoalCommandPlugin):
         evaluator = IndependentEvaluator(config=config, log=ctx.log)
         scheduler = LoopScheduler(config=config, log=ctx.log)
 
-        # 8. 构建并运行 LoopKernel
+        # 8. 构建并运行 LoopKernel；run_id 由插件生成一次并贯穿目录/状态/事件
+        config.extra["run_id"] = run_id
         kernel = LoopKernel(
             config=config,
             discovery_probe=discovery_probe,
@@ -160,6 +165,7 @@ class LoopEngineeringPlugin(GoalCommandPlugin):
             memory=memory,
             scheduler=scheduler,
             log=ctx.log,
+            run_id=run_id,
         )
 
         try:
@@ -173,10 +179,30 @@ class LoopEngineeringPlugin(GoalCommandPlugin):
                 run_state.mark_failed(str(exc))
             except Exception:
                 pass
+            ctx.extra["exit_code"] = 1
             return False
 
-        # 9. 根据最终状态返回
+        # 9. 根据最终状态返回；提交状态只报告请求与否，不虚增 committed_count。
+        commit_status = config.extra.get(
+            "commit_status", "requested" if config.auto_commit else "not_requested"
+        )
+        ctx.log(f"🔐 loop-engineering commit_status={commit_status}", "INFO")
+        ctx.extra["commit_status"] = commit_status
+        ctx.extra["run_id"] = run_id
+        if config.auto_commit and commit_status != "committed":
+            # 当前 HandoffAdapter 没有精确路径 commit API。用户显式要求
+            # auto_commit 时不能把“未执行提交”静默作为 completed=0；
+            # 代码验证结果与提交请求必须分别如实报告。
+            ctx.log(
+                "❌ 显式 auto_commit 未兑现：当前 loop-engineering 没有可用的"
+                "安全提交实现；committed_count=0，保留工作区",
+                "ERROR",
+            )
+            ctx.extra["exit_code"] = 1
+            ctx.extra["error_code"] = "auto_commit_unavailable"
+            return False
         if report.final_status == "completed":
+            ctx.extra["exit_code"] = 0
             ctx.log(
                 f"✅ loop-engineering 完成：run_id={report.run_id} "
                 f"iterations={report.total_iterations} "
@@ -190,6 +216,7 @@ class LoopEngineeringPlugin(GoalCommandPlugin):
             f"run_id={report.run_id}",
             "ERROR",
         )
+        ctx.extra["exit_code"] = 1
         return False
 
     def _resolve_objective(

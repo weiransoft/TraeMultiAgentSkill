@@ -28,6 +28,7 @@ class GoalGraphPlugin(GoalCommandPlugin):
             "loop",
             "autonomous",
             "loop-engineering",
+            "project-full-lifecycle",
         }
 
     @property

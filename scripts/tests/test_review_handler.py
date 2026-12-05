@@ -118,14 +118,23 @@ class TestReviewHandler(unittest.TestCase):
         )
 
     def test_h1_review_passed(self):
-        """H1: 审查通过 → success。"""
+        """H1: 消费 Verify 的真实通过证据后审查通过，不重复执行测试。"""
         handler = ReviewHandler()
         ctx = self._create_iter_ctx(test_command=f"python3 {self.test_script}")
+        ctx.verify_artifacts.update(
+            {
+                "verification_status": "passed",
+                "test_returncode": 0,
+                "test_results": [2, 0, 0],
+                "evidence_ids": ["ev-test-1"],
+            }
+        )
         result = handler.handle(ctx)
 
-        self.assertEqual(result.kind, "success")
+        self.assertEqual(result.kind, "success", result.error)
         self.assertTrue(result.artifacts.get("overall_passed", False))
         self.assertEqual(result.artifacts.get("gap_count", -1), 0)
+        self.assertEqual(result.artifacts.get("test_evidence_source"), "verify_artifacts")
         # 验证报告文件已生成
         report_path = result.artifacts.get("review_report_path", "")
         self.assertTrue(Path(report_path).exists())
@@ -153,11 +162,77 @@ class TestReviewHandler(unittest.TestCase):
 
         handler = ReviewHandler()
         ctx = self._create_iter_ctx(test_command=f"python3 {self.test_script}")
+        ctx.verify_artifacts.update(
+            {
+                "verification_status": "passed",
+                "test_returncode": 0,
+                "test_results": [2, 0, 0],
+                "evidence_ids": ["ev-test-1"],
+            }
+        )
         result = handler.handle(ctx)
 
         self.assertEqual(result.kind, "retriable")
         self.assertFalse(result.artifacts.get("overall_passed", True))
         self.assertGreater(result.artifacts.get("gap_count", 0), 0)
+
+    def test_review_without_verify_evidence_is_unverifiable_and_never_runs_tests(self):
+        """只有 test_command 而无 Verify 结果时 D3 阻断，不执行默认 shell 测试。"""
+        marker = self.project_root / "review-must-not-execute.txt"
+        self.test_script.write_text(
+            f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n"
+        )
+        handler = ReviewHandler()
+        ctx = self._create_iter_ctx(test_command=f"python3 {self.test_script}")
+        result = handler.handle(ctx)
+
+        self.assertIn(result.kind, ("retriable", "failed"))
+        self.assertFalse(result.artifacts.get("overall_passed", True))
+        self.assertEqual(result.artifacts.get("test_status"), "unverifiable")
+        self.assertFalse(marker.exists())
+        d3_gaps = [
+            gap for gap in result.artifacts.get("gap_list", [])
+            if "D3" in gap.get("dimension", "")
+        ]
+        self.assertTrue(d3_gaps)
+
+    def test_review_uses_failed_verify_evidence_without_rerun(self):
+        """Verify 已失败时保留失败结论，Review 不得再跑一次测试试图翻绿。"""
+        handler = ReviewHandler()
+        ctx = self._create_iter_ctx(test_command=f"python3 {self.test_script}")
+        ctx.verify_artifacts.update(
+            {
+                "verification_status": "failed",
+                "test_returncode": 1,
+                "test_results": [1, 1, 0],
+                "evidence_ids": ["ev-test-failed"],
+            }
+        )
+        result = handler.handle(ctx)
+        self.assertEqual(result.kind, "retriable")
+        self.assertEqual(result.artifacts.get("test_status"), "failed")
+        self.assertEqual(result.artifacts.get("test_failed"), 1)
+
+    def test_forged_passed_artifact_with_missing_evidence_is_blocked(self):
+        """有 EvidenceStore 时，伪造 passed artifacts/不存在证据 ID 不能放行。"""
+        from engineering.evidence import EvidenceStore
+
+        store = EvidenceStore(self.project_root / ".gnhf" / "runs" / "r1", "r1")
+        handler = ReviewHandler()
+        ctx = self._create_iter_ctx()
+        ctx.evidence_store = store
+        ctx.verify_artifacts.update(
+            {
+                "verification_status": "passed",
+                "test_returncode": 0,
+                "test_results": [99, 0, 0],
+                "evidence_ids": ["ev-999999"],
+            }
+        )
+        result = handler.handle(ctx)
+        self.assertNotEqual(result.kind, "success")
+        self.assertEqual(result.artifacts.get("test_status"), "unverifiable")
+        self.assertFalse(result.artifacts.get("overall_passed", True))
 
     def test_h3_checker_exception(self):
         """H3: 检查器异常 → fatal。"""
@@ -185,6 +260,21 @@ class TestReviewHandler(unittest.TestCase):
         result = handler.handle(ctx)
         self.assertEqual(result.kind, "retriable")
         self.assertTrue(result.artifacts.get("review_skipped", False))
+        self.assertEqual(result.artifacts.get("review_status"), "legacy_no_docs")
+
+    def test_h4b_engineering_no_docs_waits_for_user(self):
+        """工程合同路径缺文档必须等待，不得沿用旧 no_docs retriable。"""
+        self.prd_path.unlink()
+        self.arch_path.unlink()
+        handler = ReviewHandler()
+        ctx = self._create_iter_ctx()
+        ctx.verify_artifacts = {"engineering_review": True}
+
+        result = handler.handle(ctx)
+        self.assertEqual(result.kind, "waiting_for_user")
+        self.assertEqual(result.artifacts.get("review_status"), "waiting_for_user")
+        self.assertTrue(result.artifacts.get("needs_info"))
+        self.assertFalse(result.artifacts.get("overall_passed", True))
 
 
 if __name__ == "__main__":

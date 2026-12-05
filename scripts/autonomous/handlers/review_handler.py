@@ -61,26 +61,47 @@ class ReviewHandler(StageHandler):
         # 收集文档路径
         doc_paths = self._collect_doc_paths(project_root, iter_ctx)
 
-        # 检查是否有可用文档
+        # 检查是否有可用文档。新工程合同下缺少 Spec/必要审查输入必须等待
+        # 用户；只有显式 legacy 调用保留旧 no_docs retriable 行为。
         available_docs = {k: v for k, v in doc_paths.items() if v and v.exists()}
+        engineering_mode = bool(
+            getattr(iter_ctx, "evidence_store", None) is not None
+            or (iter_ctx.verify_artifacts or {}).get("engineering_review")
+        )
         if not available_docs:
+            if not engineering_mode:
+                return StageResult(
+                    kind="retriable",
+                    summary="文档对照审查跳过：未找到任何设计文档（PRD/架构/SPEC/测试计划）",
+                    artifacts={"review_skipped": True, "reason": "no_docs", "review_status": "legacy_no_docs"},
+                    error="未找到设计文档，无法执行文档对照审查",
+                )
             return StageResult(
-                kind="retriable",
-                summary="文档对照审查跳过：未找到任何设计文档（PRD/架构/SPEC/测试计划）",
-                artifacts={"review_skipped": True, "reason": "no_docs"},
-                error="未找到设计文档，无法执行文档对照审查",
+                kind="waiting_for_user",
+                summary="缺少 Spec/设计文档，不能执行工程评审；请提供文档或显式 N/A 批准",
+                artifacts={
+                    "review_skipped": True,
+                    "reason": "missing_review_input",
+                    "review_status": "waiting_for_user",
+                    "needs_info": ["请提供 Spec/设计文档，或显式批准对应审查轴 N/A"],
+                    "overall_passed": False,
+                },
+                error="missing_review_input",
             )
 
-        # 获取测试命令
+        # 只消费 Verify 已产生的真实测试证据。Review 不允许自行执行测试，
+        # 否则 pytest||unittest 可能掩盖前一次失败，或在 D4 重复跑测试。
         test_command = self._get_test_command(iter_ctx)
+        test_evidence = self._get_verify_test_evidence(iter_ctx)
 
-        # 构造检查器并执行检查
+        # 构造检查器并执行静态检查；D3/D4 使用上面的 Verify 结果。
         try:
             checker = DocCodeConsistencyChecker(
                 project_root=project_root,
                 doc_paths=available_docs,
                 test_command=test_command,
                 test_timeout_sec=600.0,
+                test_evidence=test_evidence,
             )
             report = checker.check_all()
         except Exception as e:
@@ -114,6 +135,12 @@ class ReviewHandler(StageHandler):
             "integration_connected": sum(1 for i in report.integration_checks if i.status == "connected"),
             "test_passed": report.test_result.passed if report.test_result else 0,
             "test_failed": report.test_result.failed if report.test_result else 0,
+            "test_status": report.test_result.status if report.test_result else "unverifiable",
+            "test_returncode": report.test_result.returncode if report.test_result else None,
+            "test_evidence_ids": list(report.test_result.evidence_ids) if report.test_result else [],
+            "test_evidence_source": (
+                "verify_artifacts" if test_evidence else "missing_verify_evidence"
+            ),
             "todo_total": len(report.todo_items),
             "todo_unimplemented": sum(1 for t in report.todo_items if not t.has_implementation),
             "deviation_count": len(report.deviation_items),
@@ -197,23 +224,103 @@ class ReviewHandler(StageHandler):
         return doc_paths
 
     def _get_test_command(self, iter_ctx: "IterationContext") -> str:
-        """获取测试命令。
+        """返回 Verify 实际使用的命令，仅用于报告，不再提供默认执行命令。"""
+        artifacts = iter_ctx.verify_artifacts or {}
+        return str(artifacts.get("test_command", "") or "")
 
-        优先从 verify_artifacts 获取，其次从 notes_snapshot 中提取。
+    def _get_verify_test_evidence(self, iter_ctx: "IterationContext") -> Dict[str, object]:
+        """从 Verify artifacts 构造 D3 所需的最小真实证据摘要。
 
-        Args:
-            iter_ctx: 迭代上下文
-
-        Returns:
-            str: 测试命令
+        支持 ``test_results=[passed, failed, skipped]`` 以及已解析的
+        passed/failed/total 字段。只有显式 verification_status 与 returncode
+        会被传递；DocChecker 会再次检查 rc、失败数和测试总数。缺少这些
+        输入时返回空字典，D3 因此为 unverifiable。
         """
-        # 从 verify_artifacts 获取
-        if iter_ctx.verify_artifacts:
-            cmd = iter_ctx.verify_artifacts.get("test_command", "")
-            if cmd:
-                return cmd
-        # 默认命令
-        return "python3 -m pytest -v 2>&1 || python3 -m unittest discover -s tests -p 'test_*.py' 2>&1"
+        artifacts = dict(iter_ctx.verify_artifacts or {})
+        if not artifacts:
+            return {}
+        raw_results = artifacts.get("test_results")
+        passed = artifacts.get("test_passed", artifacts.get("passed"))
+        failed = artifacts.get("test_failed", artifacts.get("failed"))
+        skipped = artifacts.get("test_skipped", artifacts.get("skipped"))
+        if isinstance(raw_results, (list, tuple)) and len(raw_results) >= 3:
+            passed, failed, skipped = raw_results[0], raw_results[1], raw_results[2]
+        total = artifacts.get("tests_total", artifacts.get("total"))
+        if total is None:
+            try:
+                total = int(passed or 0) + int(failed or 0) + int(skipped or 0)
+            except (TypeError, ValueError):
+                total = 0
+        evidence_ids = artifacts.get("test_evidence_ids") or artifacts.get("evidence_ids") or []
+        if isinstance(evidence_ids, str):
+            evidence_ids = [evidence_ids]
+        evidence_ids = list(evidence_ids or [])
+        store = getattr(iter_ctx, "evidence_store", None)
+        if store is not None and evidence_ids:
+            # artifacts 是阶段摘要而非可信根。存在 EvidenceStore 时，必须
+            # 逐项核对真实 test 证据及其 metadata；伪造一个 passed artifact
+            # 或不存在的 evidence_id 不能让 D3 放行。
+            try:
+                records = {
+                    record.evidence_id: record
+                    for record in store.list_records()
+                    if record.kind == "test"
+                }
+                selected = [records.get(str(eid)) for eid in evidence_ids]
+                if any(record is None for record in selected):
+                    return {
+                        "status": "unverifiable",
+                        "returncode": None,
+                        "passed": 0,
+                        "failed": 0,
+                        "skipped": 0,
+                        "total": 0,
+                        "evidence_ids": evidence_ids,
+                        "output_tail": "引用的 Verify test evidence 不存在或不是 test 类型",
+                    }
+                latest = selected[-1]
+                metadata = latest.metadata
+                passed = metadata.get("passed", passed)
+                failed = metadata.get("failed", failed)
+                skipped = metadata.get("skipped", skipped)
+                total = metadata.get("total", total)
+                returncode = latest.returncode
+                if latest.status != "passed" or returncode != 0:
+                    status = "failed" if latest.status == "failed" else "unverifiable"
+                else:
+                    status = "passed"
+                output_path = store.resolve_record_output(latest)
+                output_tail = output_path.read_text(
+                    encoding="utf-8", errors="replace"
+                )[-12000:]
+            except Exception as exc:
+                return {
+                    "status": "unverifiable",
+                    "returncode": None,
+                    "passed": 0,
+                    "failed": 0,
+                    "skipped": 0,
+                    "total": 0,
+                    "evidence_ids": evidence_ids,
+                    "output_tail": f"Verify 证据读取/校验失败: {type(exc).__name__}: {exc}",
+                }
+        returncode = artifacts.get("test_returncode", artifacts.get("returncode")) if store is None else returncode
+        status = artifacts.get("verification_status", artifacts.get("test_status")) if store is None else status
+        if not status and returncode is not None:
+            # 仅有 rc 不能证明测试数量，保留为 unverifiable；不能因为 rc=0
+            # 就自行推断 passed。
+            status = "unverifiable"
+        return {
+            "status": status or "unverifiable",
+            "returncode": returncode,
+            "passed": passed or 0,
+            "failed": failed or 0,
+            "skipped": skipped or 0,
+            "total": total or 0,
+            "output_tail": artifacts.get("test_output_tail", ""),
+            "duration_sec": artifacts.get("test_duration_sec", 0.0),
+            "evidence_ids": list(evidence_ids or []),
+        }
 
     def _write_report(self, project_root: Path, report: ConsistencyReport) -> Path:
         """将审查报告写入文件。

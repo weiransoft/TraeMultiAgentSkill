@@ -65,8 +65,8 @@ class TestBackwardCompat(unittest.TestCase):
         import facade
         import dispatch.legacy
         from plugins import BUILTIN_PLUGINS
-        # Phase 18 新增 autonomous plugin + Loop Engineering 新增 loop-engineering，共 7 个
-        self.assertEqual(len(BUILTIN_PLUGINS), 7)
+        # Phase 18 + Loop Engineering + Project Lifecycle，共 8 个
+        self.assertEqual(len(BUILTIN_PLUGINS), 8)
 
     def test_07_dispatch_legacy_no_reverse_import(self):
         # 风险-6 验证：dispatch.legacy 不反向 import facade / 薄壳
@@ -102,8 +102,8 @@ class TestBackwardCompat(unittest.TestCase):
         from plugins import BUILTIN_PLUGINS
         d = GoalDispatcher(plugins=list(BUILTIN_PLUGINS))
         names = [p.name for p in d.list_plugins()]
-        # Phase 18 新增 autonomous + Loop Engineering 新增 loop-engineering，共 7 个
-        self.assertEqual(len(names), 7)
+        # 含 project-full-lifecycle，共 8 个
+        self.assertEqual(len(names), 8)
         self.assertIn("goal-cancel", names)
         self.assertIn("goal-graph", names)
         self.assertIn("goal-resume", names)
@@ -118,8 +118,8 @@ class TestBackwardCompat(unittest.TestCase):
         from plugins import BUILTIN_PLUGINS
         d = GoalDispatcher(plugins=list(BUILTIN_PLUGINS))
         names = [p.name for p in d.list_plugins()]
-        # 验证 7 个 plugin 全部存在
-        self.assertEqual(len(names), 7)
+        # 验证 8 个 plugin 全部存在
+        self.assertEqual(len(names), 8)
         # 验证 autonomous 在列表中
         self.assertIn("autonomous", names)
 
@@ -234,10 +234,10 @@ class TestEndToEndDispatch(unittest.TestCase):
         from facade import _dispatch_through_v3
         args = self._make_args(task="")  # task 空 + 无 plugin 模式 → 必填错误
         rc = _dispatch_through_v3(args)
-        self.assertEqual(rc, 1)  # 必填校验失败
+        self.assertEqual(rc, 2)  # task 必填属于预检参数错误
 
     def test_project_root_not_exists(self):
         from facade import _dispatch_through_v3
         args = self._make_args(project_root="/nonexistent/path/12345")
         rc = _dispatch_through_v3(args)
-        self.assertEqual(rc, 1)  # 项目根目录不存在
+        self.assertEqual(rc, 2)  # 项目根目录不存在属于预检错误

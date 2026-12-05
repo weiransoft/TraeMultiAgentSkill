@@ -93,8 +93,8 @@ class TestFacadeProjectRootMissing(unittest.TestCase):
         with facade._watcher_tracking_lock:
             facade._watcher_refs.clear()
 
-    def test_nonexistent_project_root_returns_1(self):
-        """不存在的 project_root → 退出码 1。"""
+    def test_nonexistent_project_root_returns_2(self):
+        """不存在的 project_root → 预检退出码 2。"""
         nonexistent = self._tmp / "ghost"
         args = argparse.Namespace(
             project_root=str(nonexistent),
@@ -113,7 +113,7 @@ class TestFacadeProjectRootMissing(unittest.TestCase):
             agent="auto",
         )
         rc = _dispatch_through_v3(args)
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 2)
 
 
 class TestFacadeTaskRequired(unittest.TestCase):
@@ -134,8 +134,8 @@ class TestFacadeTaskRequired(unittest.TestCase):
         with facade._watcher_tracking_lock:
             facade._watcher_refs.clear()
 
-    def test_missing_task_without_exemption_returns_1(self):
-        """task 为空 + 非豁免模式 → 退出码 1。"""
+    def test_missing_task_without_exemption_returns_2(self):
+        """task 为空 + 非豁免模式 → 预检退出码 2。"""
         args = argparse.Namespace(
             project_root=str(self.project_root),
             task=None,  # 关键：task 缺失
@@ -153,10 +153,10 @@ class TestFacadeTaskRequired(unittest.TestCase):
             agent="auto",
         )
         rc = _dispatch_through_v3(args)
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 2)
 
-    def test_task_file_missing_returns_1(self):
-        """task_file 指定但不存在的文件 → 退出码 1。"""
+    def test_task_file_missing_returns_2(self):
+        """task_file 指定但不存在的文件 → 预检退出码 2。"""
         args = argparse.Namespace(
             project_root=str(self.project_root),
             task="hello",
@@ -174,7 +174,7 @@ class TestFacadeTaskRequired(unittest.TestCase):
             agent="auto",
         )
         rc = _dispatch_through_v3(args)
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 2)
 
     def test_exemption_goal_graph_skips_task_required(self):
         """--goal-graph 模式豁免 task 必填（即使 task=None 也允许执行）。"""
@@ -532,8 +532,8 @@ class TestFacadeMutexViolation(unittest.TestCase):
         with facade._watcher_tracking_lock:
             facade._watcher_refs.clear()
 
-    def test_mutex_violation_returns_1(self):
-        """goal-cancel + goal-resume 同时设置 → mutex 违反 → 退出码 1。"""
+    def test_mutex_violation_returns_2(self):
+        """goal-cancel + goal-resume 同时设置 → mutex 违反 → 退出码 2。"""
         args = argparse.Namespace(
             project_root=str(self.project_root),
             task="hello",
@@ -551,8 +551,8 @@ class TestFacadeMutexViolation(unittest.TestCase):
             agent="auto",
         )
         rc = _dispatch_through_v3(args)
-        # mutex 校验失败 → 退出码 1
-        self.assertEqual(rc, 1)
+        # mutex 校验失败 → 预检退出码 2
+        self.assertEqual(rc, 2)
 
 
 class TestFacadeWatcherConstructionException(unittest.TestCase):

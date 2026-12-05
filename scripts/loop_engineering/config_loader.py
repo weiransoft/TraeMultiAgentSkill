@@ -13,7 +13,8 @@ import argparse
 from pathlib import Path
 from typing import Any, Dict, Optional, Type
 
-from autonomous.config_loader import AutonomousConfig, load_config
+from autonomous.config_loader import AutonomousConfig, SimpleYAMLParser, load_config
+from autonomous.smart_confirmation import SmartConfirmation
 from loop_engineering.models import (
     DiscoveryMode,
     EvaluatorMode,
@@ -43,6 +44,28 @@ def _coerce_enum(value: Any, enum_cls: Type[Any], default: Any) -> Any:
         return default
 
 
+def _yaml_explicit_auto_commit(root: Path) -> bool:
+    """仅当用户/项目 YAML 显式配置 auto_commit 时返回其布尔值。
+
+    load_config() 会把缺失字段填成旧默认 True，因此不能用加载结果判断
+    “是否显式授权”。这里只读取同一组配置文件中的显式键；项目级覆盖用户级。
+    解析/读取失败时 fail closed（False），不影响其余配置加载。
+    """
+    parser = SimpleYAMLParser()
+    merged_value: Optional[bool] = None
+    paths = [Path.home() / ".trae" / "autonomous.yml", root / ".trae" / "autonomous.yml"]
+    for path in paths:
+        if not path.is_file():
+            continue
+        try:
+            data = parser.parse(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError):
+            continue
+        if "auto_commit" in data:
+            merged_value = bool(data["auto_commit"])
+    return bool(merged_value)
+
+
 def build_loop_config(
     args: Optional[argparse.Namespace] = None,
     project_root: Optional[Path] = None,
@@ -63,9 +86,18 @@ def build_loop_config(
     Returns:
         LoopEngineeringConfig: 合并后的配置。
     """
-    root = Path(project_root) if project_root else Path(".").resolve()
+    root_from_argument = project_root is not None
+    if root_from_argument:
+        root = Path(project_root).resolve()
+    elif args is not None and getattr(args, "project_root", None):
+        # 兼容直接调用 build_loop_config(args) 的旧行为：保留该路径值；
+        # facade 会显式传入已 resolve 并校验的 project_root。
+        root = Path(args.project_root)
+    else:
+        root = Path(".").resolve()
 
     # 加载 autonomous 配置（如果未传入）
+    config_supplied = autonomous_config is not None
     auto_cfg = autonomous_config
     if auto_cfg is None:
         try:
@@ -75,6 +107,39 @@ def build_loop_config(
 
     # 基础默认值
     cfg = LoopEngineeringConfig(project_root=root)
+
+    # 安全默认：旧 AutonomousConfig/LoopEngineeringConfig 的 auto_commit=True
+    # 不能被当作显式授权。只有调用方显式传入配置对象，或 YAML 明确写了
+    # auto_commit: true，才从配置开启；CLI --auto-commit 为正向开关，
+    # --auto-no-commit 始终优先。
+    cfg.auto_commit = False
+    if config_supplied:
+        cfg.auto_commit = bool(getattr(auto_cfg, "auto_commit", False))
+    elif _yaml_explicit_auto_commit(root):
+        cfg.auto_commit = True
+    if args is not None and getattr(args, "auto_commit", False):
+        cfg.auto_commit = True
+    if args is not None and getattr(args, "auto_no_commit", False):
+        cfg.auto_commit = False
+    cfg.extra["commit_status"] = "requested" if cfg.auto_commit else "not_requested"
+    # 旧默认命令显式传 -p test_*.py，而授权器将 pytest 的 -p 视为插件
+    # 风险参数。unittest discover 的 -p 在这里只是文件名模式；仅对这个
+    # 固定默认值做等价规范化，其他用户自定义 -p 仍需显式批准。
+    if cfg.test_command == "python3 -m unittest discover -s tests -p 'test_*.py'":
+        cfg.test_command = "python3 -m unittest discover -s tests"
+    # Handoff 的测试/lint/安全扫描必须经过同一 fail-closed 授权器。允许
+    # 调用方在 extra 中替换为带审批存储/审计包装的实例；默认使用标准策略。
+    cfg.extra.setdefault("command_authorizer", SmartConfirmation())
+    if args is not None:
+        run_id = str(getattr(args, "run_id", "") or "")
+        task_id = str(getattr(args, "task_id", "") or getattr(args, "task", "") or "")
+        if run_id:
+            cfg.extra.setdefault("run_id", run_id)
+        if task_id:
+            cfg.extra.setdefault("task_id", task_id)
+
+    if getattr(auto_cfg, "stop_when", ""):
+        cfg.stop_when = str(auto_cfg.stop_when)
 
     # 从 autonomous 配置覆盖（仅 loop_* 字段）
     if auto_cfg.loop_engineering_enabled:
@@ -114,12 +179,14 @@ def build_loop_config(
         cfg.sampling_read_ratio = _coerce_float(
             getattr(args, "loop_sampling_read_ratio", None), cfg.sampling_read_ratio
         )
-        if getattr(args, "project_root", None):
-            cfg.project_root = Path(args.project_root)
-        if getattr(args, "task", None):
-            # task 作为 stop_when 的默认补充，但不覆盖显式 stop_when
-            if not cfg.stop_when:
-                cfg.stop_when = str(args.task)
+        # facade 显式传入的根优先；直接传 args 的旧调用保留原路径覆盖语义。
+        cfg.project_root = root
+        cli_stop_when = getattr(args, "loop_stop_when", None)
+        if cli_stop_when is not None and str(cli_stop_when).strip():
+            cfg.stop_when = str(cli_stop_when)
+        elif not cfg.stop_when and getattr(args, "task", None):
+            # 仅当 CLI/配置均未给停止条件时，保留旧的 task 回退行为。
+            cfg.stop_when = str(args.task)
 
     return cfg
 
@@ -163,7 +230,12 @@ def loop_config_to_dict(cfg: LoopEngineeringConfig) -> Dict[str, Any]:
         "test_timeout_sec": cfg.test_timeout_sec,
         "security_analyzer": cfg.security_analyzer,
         "auto_commit": cfg.auto_commit,
-        "extra": dict(cfg.extra),
+        # command_authorizer 是运行时策略对象，不是 JSON 配置。序列化时
+        # 排除，避免持久化失败；恢复运行后由 build_loop_config 重新注入。
+        "extra": {
+            key: value for key, value in cfg.extra.items()
+            if key != "command_authorizer"
+        },
     }
 
 

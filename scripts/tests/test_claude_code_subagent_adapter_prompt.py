@@ -1,6 +1,6 @@
 """测试 ClaudeCodeSubAgentAdapter 的 Ponytail 决策梯注入与线程安全。
 
-测试用例编号：TC-AP-01 ~ TC-AP-12
+测试用例编号：TC-AP-01 ~ TC-AP-19
 
 覆盖场景：
 1. _build_agent_prompt 参数化注入决策梯（ponytail_decision_ladder 优先）
@@ -11,12 +11,17 @@
 6. 不同角色注入不同强度的决策梯
 7. context 中 ponytail_decision_ladder 为空字符串时不注入
 8. 完整 prompt 结构包含 Karpathy 原则 + 决策梯 + 上下文
+9. Claude CLI 非交互 argv、最终结果提取、401/403 快速失败、超时与进程组清理
 """
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
+import textwrap
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -275,6 +280,208 @@ class TestClaudeCodeSubAgentAdapterPrompt(unittest.TestCase):
         # ULTRA 模式应包含 YAGNI 极端主义提示
         self.assertIn("Ponytail 决策梯", prompt)
         self.assertIn("ULTRA", prompt)
+
+    # ------------------------------------------------------------------
+    # TC-AP-13: Claude CLI 必须以非交互模式运行，并使用流式 JSON 协议
+    # ------------------------------------------------------------------
+    def test_13_claude_command_uses_print_and_stream_json_without_prompt_argv(self):
+        """TC-AP-13: 无 TTY 时不得启动交互会话，提示词只能经 stdin 传入。"""
+        with patch(
+            "claude_code_subagent_adapter.shutil.which",
+            return_value="/opt/test-bin/claude",
+        ):
+            argv = self.adapter._build_claude_command("sensitive prompt $(touch x)")
+
+        self.assertIsNotNone(argv)
+        self.assertEqual(argv[0], "/opt/test-bin/claude")
+        self.assertIn("-p", argv)
+        self.assertEqual(argv[argv.index("--output-format") + 1], "stream-json")
+        self.assertIn("--verbose", argv)
+        self.assertIn("--no-session-persistence", argv)
+        self.assertNotIn("sensitive prompt $(touch x)", argv)
+
+
+class TestClaudeCodeSubAgentProcessProtocol(unittest.TestCase):
+    """用临时可执行 CLI 验证真实 subprocess 协议，不 mock 生产执行逻辑。"""
+
+    def setUp(self):
+        """创建隔离目录；每个用例生成自己的假 CLI，避免共享状态。"""
+        self.temp_dir = tempfile.TemporaryDirectory(prefix="claude-adapter-test-")
+        self.bin_dir = Path(self.temp_dir.name) / "bin"
+        self.bin_dir.mkdir()
+        self.executable = self.bin_dir / "claude"
+        self.adapter = ClaudeCodeSubAgentAdapter()
+        self.original_path = os.environ.get("PATH", "")
+
+    def tearDown(self):
+        """恢复 PATH 并清理全部临时可执行文件。"""
+        os.environ["PATH"] = self.original_path
+        self.temp_dir.cleanup()
+
+    def _write_cli(self, source: str) -> None:
+        """写入带 shebang 的临时 Python CLI，并赋予仅当前用户可执行权限。"""
+        self.executable.write_text(textwrap.dedent(source), encoding="utf-8")
+        self.executable.chmod(0o700)
+        os.environ["PATH"] = "%s%s%s" % (self.bin_dir, os.pathsep, self.original_path)
+
+    def test_14_stream_json_success_extracts_final_assistant_text(self):
+        """TC-AP-14: 不把 init 等事件原文交给生命周期，只返回最终结果文本。"""
+        self._write_cli(
+            """\
+            #!/usr/bin/env python3
+            import json, sys
+            prompt = sys.stdin.read()
+            assert "complete-the-task" in prompt
+            print(json.dumps({"type": "system", "subtype": "init", "tools": []}), flush=True)
+            print(json.dumps({
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "中间说明"}]},
+            }), flush=True)
+            print(json.dumps({
+                "type": "result", "subtype": "success", "is_error": False,
+                "result": "最终产物\\n```json\\n{\\"status\\": \\"completed\\"}\\n```",
+                "session_id": "session-test",
+            }), flush=True)
+            raise SystemExit(0)
+            """
+        )
+        result = self.adapter._invoke_via_claude_code(
+            "solo-coder", "complete-the-task", {"project_root": self.temp_dir.name}
+        )
+        self.assertTrue(result["success"], result)
+        self.assertIn("最终产物", result["output"])
+        self.assertIn('"status": "completed"', result["output"])
+        self.assertNotIn('"subtype": "init"', result["output"])
+        self.assertEqual(result["request_id"], "session-test")
+        self.assertFalse(result["timed_out"])
+
+    def test_15_authentication_retry_terminates_within_three_seconds(self):
+        """TC-AP-15: 首个 401 api_retry 即终止，禁止无意义等待完整退避链。"""
+        self._write_cli(
+            """\
+            #!/usr/bin/env python3
+            import json, sys, time
+            sys.stdin.read()
+            print(json.dumps({"type": "system", "subtype": "init"}), flush=True)
+            print(json.dumps({
+                "type": "system", "subtype": "api_retry", "attempt": 1,
+                "error_status": 401, "error": "authentication_failed",
+                "retry_delay_ms": 30000,
+            }), flush=True)
+            time.sleep(2)
+            """
+        )
+        started = time.monotonic()
+        result = self.adapter._invoke_via_claude_code(
+            "architect", "auth failure", {"project_root": self.temp_dir.name}
+        )
+        elapsed = time.monotonic() - started
+        self.assertFalse(result["success"])
+        self.assertFalse(result["timed_out"])
+        self.assertIn("401", result["error"])
+        self.assertIn("authentication", result["error"].lower())
+        self.assertLess(elapsed, 3.0, result)
+
+    def test_16_timeout_kills_process_group_and_marks_timeout(self):
+        """TC-AP-16: 超时必须返回 timed_out=true，且不能遗留 CLI 子进程。"""
+        pid_file = Path(self.temp_dir.name) / "child.pid"
+        self._write_cli(
+            """\
+            #!/usr/bin/env python3
+            import json, os, sys, time
+            from pathlib import Path
+            sys.stdin.read()
+            Path(os.environ["MAT_TEST_PID_FILE"]).write_text(str(os.getpid()), encoding="utf-8")
+            print(json.dumps({"type": "system", "subtype": "init"}), flush=True)
+            time.sleep(30)
+            """
+        )
+        # 通过 patch 缩短生产超时；先等 PID/init 落盘，确保超时发生在
+        # CLI 已启动之后，而不是 shutil.which 或解释器启动之前。
+        with patch.dict(os.environ, {"MAT_TEST_PID_FILE": str(pid_file)}):
+            with patch.object(
+                ClaudeCodeSubAgentAdapter,
+                "CLAUDE_TIMEOUT_SECONDS",
+                1.0,
+            ):
+                result = self.adapter._invoke_via_claude_code("architect", "timeout", None)
+        self.assertFalse(result["success"])
+        self.assertTrue(result["timed_out"])
+        self.assertIn("超时", result["error"])
+        self.assertTrue(pid_file.is_file())
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_17_nonzero_exit_is_failure_even_with_result_event(self):
+        """TC-AP-17: CLI 非零退出不能因存在 result 文本而被误判为成功。"""
+        self._write_cli(
+            """\
+            #!/usr/bin/env python3
+            import json, sys
+            sys.stdin.read()
+            print(json.dumps({"type": "result", "is_error": True, "result": "partial"}), flush=True)
+            print("provider failed", file=sys.stderr, flush=True)
+            raise SystemExit(7)
+            """
+        )
+        result = self.adapter._invoke_via_claude_code("test-expert", "fail", None)
+        self.assertFalse(result["success"])
+        self.assertFalse(result["timed_out"])
+        self.assertIn("7", result["error"])
+
+    def test_18_large_prompt_cannot_block_timeout_when_cli_ignores_stdin(self):
+        """TC-AP-18: CLI 不读 stdin 时，大 prompt 写入不得绕过超时控制。"""
+        self._write_cli(
+            """\
+            #!/usr/bin/env python3
+            import json, sys, time
+            print(json.dumps({"type": "system", "subtype": "init"}), flush=True)
+            time.sleep(5)
+            """
+        )
+        large_prompt = "x" * (2 * 1024 * 1024)
+        started = time.monotonic()
+        with patch.object(ClaudeCodeSubAgentAdapter, "CLAUDE_TIMEOUT_SECONDS", 0.4):
+            result = self.adapter._invoke_via_claude_code(
+                "architect", large_prompt, None
+            )
+        elapsed = time.monotonic() - started
+        self.assertFalse(result["success"])
+        self.assertTrue(result["timed_out"])
+        self.assertLess(elapsed, 2.0, "stdin 写入阻塞不得让超时等待 CLI 自行退出")
+
+    @unittest.skipIf(os.name == "nt", "POSIX 进程组继承与 killpg 专用回归")
+    def test_19_leader_exit_with_inheriting_descendant_does_not_hang(self):
+        """TC-AP-19: leader 退出但后代持有管道时，仍按超时清理整个进程组。"""
+        child_pid_file = Path(self.temp_dir.name) / "descendant.pid"
+        self._write_cli(
+            """\
+            #!/usr/bin/env python3
+            import json, os, sys, time
+            from pathlib import Path
+            sys.stdin.read()
+            pid = os.fork()
+            if pid == 0:
+                # 后代继承 stdout/stderr，且不主动关闭，模拟 Node 辅助进程。
+                Path(os.environ["MAT_CHILD_PID_FILE"]).write_text(str(os.getpid()), encoding="utf-8")
+                time.sleep(30)
+                os._exit(0)
+            print(json.dumps({"type": "result", "result": "leader done", "is_error": False}), flush=True)
+            raise SystemExit(0)
+            """
+        )
+        started = time.monotonic()
+        with patch.dict(os.environ, {"MAT_CHILD_PID_FILE": str(child_pid_file)}):
+            result = self.adapter._invoke_via_claude_code(
+                "architect", "descendant", {"project_root": self.temp_dir.name}
+            )
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 3.0, "后代持有管道不能使适配器无限等待")
+        self.assertTrue(child_pid_file.is_file())
+        child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ class GoalCancelPlugin(GoalCommandPlugin):
             "loop",
             "autonomous",
             "loop-engineering",
+            "project-full-lifecycle",
         }
 
     @property

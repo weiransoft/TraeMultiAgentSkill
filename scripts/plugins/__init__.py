@@ -23,6 +23,7 @@ from plugins.multi_goal import MultiGoalPlugin
 from plugins.loop import LoopGoalPlugin
 from plugins.loop_engineering import LoopEngineeringPlugin
 from plugins.autonomous import RalphAutonomousPlugin
+from plugins.project_lifecycle import ProjectLifecyclePlugin
 
 
 # 内置插件（H-8 契约测试覆盖）
@@ -34,6 +35,7 @@ from plugins.autonomous import RalphAutonomousPlugin
 BUILTIN_PLUGINS: list = [
     GoalCancelPlugin(),
     RalphAutonomousPlugin(),  # Phase 18 新增（priority=5）
+    ProjectLifecyclePlugin(),  # Engineering Fusion（priority=6）
     GoalGraphPlugin(),
     GoalResumePlugin(),
     MultiGoalPlugin(),
@@ -51,5 +53,6 @@ __all__ = [
     "LoopGoalPlugin",
     "LoopEngineeringPlugin",
     "RalphAutonomousPlugin",
+    "ProjectLifecyclePlugin",
     "BUILTIN_PLUGINS",
 ]

@@ -40,7 +40,7 @@ class TestGoalCancelPlugin(unittest.TestCase):
         # Phase 18：autonomous 加入互斥集
         self.assertEqual(
             self.plugin.mutex_with,
-            {"goal-graph", "goal-resume", "multi-goal", "loop", "autonomous"},
+            {"goal-graph", "goal-resume", "multi-goal", "loop", "autonomous", "loop-engineering", "project-full-lifecycle"},
         )
 
     def test_requires_task(self):
@@ -73,7 +73,7 @@ class TestGoalGraphPlugin(unittest.TestCase):
         # Phase 18：autonomous 加入互斥集
         self.assertEqual(
             self.plugin.mutex_with,
-            {"goal-cancel", "goal-resume", "multi-goal", "loop", "autonomous"},
+            {"goal-cancel", "goal-resume", "multi-goal", "loop", "autonomous", "loop-engineering", "project-full-lifecycle"},
         )
 
     def test_requires_task(self):
@@ -109,7 +109,7 @@ class TestGoalResumePlugin(unittest.TestCase):
         # Phase 18：autonomous 加入互斥集
         self.assertEqual(
             self.plugin.mutex_with,
-            {"goal-cancel", "goal-graph", "multi-goal", "loop", "autonomous"},
+            {"goal-cancel", "goal-graph", "multi-goal", "loop", "autonomous", "loop-engineering", "project-full-lifecycle"},
         )
 
     def test_requires_task(self):
@@ -142,7 +142,7 @@ class TestMultiGoalPlugin(unittest.TestCase):
         # Phase 18：autonomous 加入互斥集
         self.assertEqual(
             self.plugin.mutex_with,
-            {"goal-cancel", "goal-graph", "goal-resume", "loop", "autonomous"},
+            {"goal-cancel", "goal-graph", "goal-resume", "loop", "autonomous", "loop-engineering", "project-full-lifecycle"},
         )
 
     def test_requires_task(self):
@@ -175,7 +175,7 @@ class TestLoopGoalPlugin(unittest.TestCase):
         # Phase 18：autonomous 加入互斥集
         self.assertEqual(
             self.plugin.mutex_with,
-            {"goal-cancel", "goal-graph", "goal-resume", "multi-goal", "autonomous"},
+            {"goal-cancel", "goal-graph", "goal-resume", "multi-goal", "autonomous", "loop-engineering", "project-full-lifecycle"},
         )
 
     def test_requires_task(self):
@@ -218,7 +218,7 @@ class TestRalphAutonomousPlugin(unittest.TestCase):
         # 与 goal-cancel/goal-graph/goal-resume/multi-goal/loop 互斥
         self.assertEqual(
             self.plugin.mutex_with,
-            {"goal-cancel", "goal-graph", "goal-resume", "multi-goal", "loop"},
+            {"goal-cancel", "goal-graph", "goal-resume", "multi-goal", "loop", "loop-engineering", "project-full-lifecycle"},
         )
 
     def test_requires_task(self):
