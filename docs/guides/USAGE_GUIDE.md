@@ -255,7 +255,52 @@ trae-multi-agent/
 3. 生成角色特定的理解文档
 4. 提供项目改进建议
 
-## 9. 总结
+## 9. 子代理上下文隔离与外部记忆（v2.15）
+
+长任务不再把父会话全部历史塞进子代理 prompt，而是让每个子代理只拿一份独立任务简报
+（TaskBrief），跨角色事实落在共享状态目录，需要时用工具按需读取。
+
+### 9.1 共享状态目录
+
+- 默认：`<project_root>/.gnhf/context/<run_id>/`
+- 生命周期模式：`<run_dir>/context/`（位于 `.gnhf/runs/<run_id>/`，被 gitignore）
+- 覆盖方式：上下文键 `state_dir` / `memory_root`，或环境变量 `MAT_CONTEXT_DIR`
+
+```text
+<state_dir>/
+├── state.json             # 共享运行态（phase / current_task_id / completed_tasks / last_agent ...）
+├── index.json             # 轻量记忆索引（不含正文）
+├── scratchpad.jsonl       # 追加式事件/笔记
+├── artifacts/mem-*.json   # 完整结构化记忆
+└── agents/<brief_id>/     # 每次子代理调用独立简报与结果（互不污染）
+```
+
+### 9.2 按需读取与写入
+
+```bash
+# 当前任务工作集（子代理默认只看到这里的指针）
+python3 scripts/external_memory.py --root .gnhf/context working-set --task-id task-1
+# 检索指针 / 读取详情（默认截断 2000 字符；--max-chars 0 读完整）
+python3 scripts/external_memory.py --root .gnhf/context search "greet" --limit 5
+python3 scripts/external_memory.py --root .gnhf/context get mem-... --max-chars 2000
+# 写入结论 / scratchpad / 共享状态
+python3 scripts/external_memory.py --root .gnhf/context put --kind file_conclusion \
+  --title "结论: greet.py" --task-id task-1 --content "greet 返回 hello 前缀"
+python3 scripts/external_memory.py --root .gnhf/context scratchpad "已定位根因" --task-id task-1
+python3 scripts/external_memory.py --root .gnhf/context state --set phase=development
+```
+
+### 9.3 手动生成任务简报（宿主 LLM 自行派发子代理）
+
+```bash
+python3 scripts/context_brief.py --root .gnhf/context --agent solo-coder \
+  --task "实现 greet 函数" --context-file context.json
+```
+
+子代理结果由 `invoke_agent` 自动回写为 `agent_result` artifact 并返回 `memory_id`；
+详细契约见 `docs/dev/CONTEXT_ISOLATION_AND_EXTERNAL_MEMORY.md` 与 `CLAUDE_CODE_SUBAGENT_GUIDE.md`。
+
+## 10. 总结
 
 **trae-multi-agent** 技能为项目开发提供了全方位的支持，通过智能体协作和规范驱动开发，提高开发效率和代码质量。使用本技能，可以：
 

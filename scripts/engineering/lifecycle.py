@@ -312,6 +312,238 @@ class LifecycleStageExecutor:
         self.completion_verifier = StrictCompletionEvidenceVerifier(self.store, self.run_id)
         self._stage7_failure_evidence: List[str] = []
 
+        # v2.15：生命周期共享状态与外部记忆（<run_dir>/context，位于 .gnhf/runs
+        # 下被 gitignore 且被路径归属检查排除）。外部记忆是上下文优化辅助事实源，
+        # 证据链与门禁仍以 EvidenceStore 为唯一真源，二者通过 evidence_id 关联。
+        self.memory_store = None
+        try:
+            from external_memory import ExternalMemoryStore
+
+            self.memory_store = ExternalMemoryStore(
+                self.run_dir / "context",
+                run_id=self.run_id,
+                project_root=self.project_root,
+            )
+        except Exception as exc:
+            # 外部记忆不可写不阻断生命周期；但必须留下告警，不得伪装已落盘。
+            self.log("WARNING", "外部记忆初始化失败（仅影响上下文优化）：%s" % exc)
+
+    # ------------------------------------------------------------------ #
+    # v2.15 外部记忆辅助方法                                              #
+    # ------------------------------------------------------------------ #
+
+    def _memory_safe(self, action: str, callback: Any) -> Any:
+        """在辅助记忆写入时隔离异常并记录告警，避免影响生命周期主流程。"""
+        if self.memory_store is None:
+            return None
+        try:
+            return callback(self.memory_store)
+        except Exception as exc:
+            self.log("WARNING", "外部记忆%s失败（不影响证据链）：%s" % (action, exc))
+            return None
+
+    def _record_agent_memory(
+        self,
+        stage: WorkflowStage,
+        agent_type: str,
+        task: str,
+        call_context: Mapping[str, Any],
+        result: AgentCallResult,
+        *,
+        evidence_id: str = "",
+        task_id: str = "",
+        iteration: int = 0,
+        kind: str = "agent",
+    ) -> str:
+        """把单次 Agent 调用结果写入外部记忆，返回 memory_id（失败返回空串）。"""
+        def _write(store: Any) -> str:
+            summary = (result.error or result.output or result.status or "")[:300]
+            record = store.put(
+                "agent_result",
+                "%s %s 结果" % (stage.value, agent_type),
+                {
+                    "stage": stage.value,
+                    "agent_type": agent_type,
+                    "kind": kind,
+                    "task_id": task_id,
+                    "iteration_index": iteration,
+                    "success": result.success,
+                    "status": result.status,
+                    "output": result.output,
+                    "error": result.error,
+                    "request_id": result.request_id,
+                    "timed_out": result.timed_out,
+                    "duration_sec": result.duration_sec,
+                    "evidence_id": evidence_id,
+                    "task": task[:2000],
+                    "context_keys": sorted(str(key) for key in call_context.keys()),
+                },
+                task_id=task_id,
+                summary=summary,
+                tags=[stage.value, agent_type, "success" if result.success else "failure"],
+                refs=[item for item in (evidence_id, result.request_id) if item],
+                metadata={
+                    "stage": stage.value,
+                    "agent_type": agent_type,
+                    "evidence_id": evidence_id,
+                    "iteration_index": iteration,
+                },
+            )
+            store.append_scratchpad(
+                "%s %s %s：%s"
+                % (
+                    stage.value,
+                    agent_type,
+                    "成功" if result.success else "失败",
+                    summary[:200],
+                ),
+                task_id=task_id,
+                role=agent_type,
+                refs=[record.memory_id] + ([evidence_id] if evidence_id else []),
+            )
+            store.update_state(
+                phase=stage.value,
+                current_agent=agent_type,
+                last_memory_id=record.memory_id,
+                last_agent={
+                    "agent_type": agent_type,
+                    "stage": stage.value,
+                    "success": result.success,
+                    "memory_id": record.memory_id,
+                    "evidence_id": evidence_id,
+                },
+            )
+            return record.memory_id
+
+        return self._memory_safe("写回 agent 结果", _write) or ""
+
+    def _record_verification_memory(
+        self,
+        task_id: str,
+        command: str,
+        result: StageExecutionResult,
+        *,
+        purpose: str = "",
+    ) -> str:
+        """把任务级/运行级测试验证结果写入外部记忆并与 evidence_id 关联。"""
+        artifacts = result.artifacts if isinstance(result.artifacts, Mapping) else {}
+        status = str(
+            result.status
+            or artifacts.get("test_status")
+            or ("passed" if result.success else "failed")
+        )
+        evidence_ids = list(result.evidence_ids or [])
+        summary = str(result.summary or result.error or status)[:300]
+
+        def _write(store: Any) -> str:
+            record = store.record_verification(
+                task_id or "run",
+                command,
+                status,
+                summary=summary,
+                evidence_id=evidence_ids[0] if evidence_ids else "",
+                returncode=artifacts.get("returncode"),
+                tags=["lifecycle"] + ([purpose] if purpose else []),
+                metadata={
+                    "run_id": self.run_id,
+                    "success": result.success,
+                    "evidence_ids": evidence_ids,
+                    "test_status": artifacts.get("test_status", ""),
+                    "purpose": purpose,
+                },
+            )
+            return record.memory_id
+
+        return self._memory_safe("写回验证结果", _write) or ""
+
+    def _record_planning_memory(
+        self,
+        stage: WorkflowStage,
+        artifacts: Sequence[str],
+        summary: str,
+        artifact_data: Mapping[str, Any],
+        *,
+        evidence_id: str = "",
+    ) -> None:
+        """规划阶段产出文档后记录文件结论（路径 + 摘要 + sha256 + evidence_id）。"""
+        if not artifacts:
+            return
+        sha256_value = str(artifact_data.get("artifact_sha256") or "")
+
+        def _write(store: Any) -> None:
+            store.record_file_conclusion(
+                str(artifacts[0]),
+                summary or "%s 产出文档" % stage.output_name,
+                task_id="",
+                sha256=sha256_value,
+                tags=[stage.value, "planning"],
+                metadata={
+                    "run_id": self.run_id,
+                    "stage": stage.value,
+                    "evidence_id": evidence_id,
+                    "artifact_paths": list(artifacts),
+                },
+            )
+
+        self._memory_safe("写回规划文件结论", _write)
+
+    def _record_completion_memory(
+        self,
+        task: Any,
+        summary: str,
+        owned_paths: Sequence[str],
+        verify_result: StageExecutionResult,
+        *,
+        iteration: int,
+        evidence_ids: Sequence[str],
+    ) -> None:
+        """任务完成时记录完成事项 + 受影响文件结论。"""
+        verification = {
+            "status": verify_result.status,
+            "success": bool(verify_result.success),
+            "evidence_ids": list(verify_result.evidence_ids or []),
+        }
+
+        def _write(store: Any) -> None:
+            record = store.record_completion(
+                task.task_id,
+                summary or "任务 %s 已完成" % task.task_id,
+                artifacts=list(owned_paths),
+                verification=verification,
+                agent_type="solo-coder",
+                tags=["lifecycle"],
+                metadata={
+                    "run_id": self.run_id,
+                    "iteration_index": iteration,
+                    "evidence_ids": list(evidence_ids),
+                },
+            )
+            # 为受影响文件记录结论；sha256 读取失败不影响完成记录。
+            import hashlib
+
+            for path in list(owned_paths)[:20]:
+                file_sha = ""
+                try:
+                    full_path = (self.project_root / path).resolve()
+                    if full_path.is_file():
+                        file_sha = hashlib.sha256(full_path.read_bytes()).hexdigest()
+                except (OSError, ValueError):
+                    file_sha = ""
+                store.record_file_conclusion(
+                    path,
+                    "任务 %s 修改并通过验证" % task.task_id,
+                    task_id=task.task_id,
+                    sha256=file_sha,
+                    tags=["lifecycle", "development"],
+                    metadata={
+                        "run_id": self.run_id,
+                        "completion_memory_id": record.memory_id,
+                        "evidence_ids": list(evidence_ids),
+                    },
+                )
+
+        self._memory_safe("写回任务完成记录", _write)
+
     # ------------------------------------------------------------------ #
     # Controller entry and common result helpers
     # ------------------------------------------------------------------ #
@@ -320,13 +552,22 @@ class LifecycleStageExecutor:
     ) -> StageExecutionResult:
         self.run_id = str(context.get("run_id") or self.run_id)
         iteration = int(context.get("iteration_index", 1))
+        # 共享状态记录当前阶段（失败不影响主流程）。
+        self._memory_safe(
+            "更新当前阶段",
+            lambda store: store.update_state(phase=stage.value),
+        )
         try:
             if stage in _STAGE_AGENTS and stage != WorkflowStage.DEVELOPMENT:
                 return self._execute_planning_stage(stage, iteration, context)
             if stage == WorkflowStage.DEVELOPMENT:
                 return self._execute_development(iteration, context)
             if stage == WorkflowStage.TEST_VERIFICATION:
-                return self._execute_tests(iteration, context)
+                verify_result = self._execute_tests(iteration, context)
+                self._record_verification_memory(
+                    "", self.test_command, verify_result, purpose="lifecycle-final-test"
+                )
+                return verify_result
             if stage == WorkflowStage.DOC_CODE_REVIEW:
                 return self._execute_review(iteration, context)
         except Exception as exc:
@@ -411,6 +652,10 @@ class LifecycleStageExecutor:
                 "auto_commit": False,
             }
         )
+        # v2.15：向子代理传递共享状态目录；适配器据此生成任务简报、读取当前
+        # 任务工作集并把结果回写外部记忆（不再把父上下文历史整体塞进 prompt）。
+        if self.memory_store is not None:
+            call_context.setdefault("state_dir", str(self.memory_store.root))
         if task_id:
             call_context["task_id"] = task_id
         if attempt_id:
@@ -454,6 +699,21 @@ class LifecycleStageExecutor:
             summary=(result.error or result.output[:300] or result.status),
             metadata={"agent_type": agent_type},
         )
+        # v2.15：Agent 结果写入外部记忆；完整输出留在 artifact，父上下文只
+        # 保留 memory_id 指针，并更新共享状态 phase/current_agent。
+        memory_id = self._record_agent_memory(
+            stage,
+            agent_type,
+            task,
+            call_context,
+            result,
+            evidence_id=record.evidence_id,
+            task_id=task_id,
+            iteration=iteration,
+            kind=kind,
+        )
+        if memory_id:
+            result.metadata["memory_id"] = memory_id
         payload = parse_needs_info_output(result.output)
         return result, record.evidence_id, payload
 
@@ -679,6 +939,14 @@ class LifecycleStageExecutor:
             # The conventional PRD may not have existed when paths were
             # discovered. Register the newly produced artifact for D1-D6.
             self.doc_paths[doc_key] = self.project_root / artifacts[0]
+        # v2.15：规划产物记录文件结论，后续阶段按需检索而不必重读全量文档。
+        self._record_planning_memory(
+            stage,
+            artifacts,
+            summary,
+            artifact_data,
+            evidence_id=evidence_id or "",
+        )
         return self._result(
             stage,
             success=True,
@@ -967,6 +1235,13 @@ class LifecycleStageExecutor:
                 break
             claims += 1
             task = claim.task
+            # v2.15：共享状态标记当前任务，工作集只呈现该任务的记忆指针。
+            self._memory_safe(
+                "更新当前任务",
+                lambda store, tid=task.task_id: store.update_state(
+                    current_task_id=tid, phase="development"
+                ),
+            )
             lease_lost: List[BaseException] = []
             heartbeat = LeaseHeartbeat(
                 self.task_manager,
@@ -1291,6 +1566,15 @@ class LifecycleStageExecutor:
                 outputs=owned_paths,
                 run_id=self.run_id,
                 **complete_kwargs,
+            )
+            # v2.15：任务完成写入外部记忆（完成事项 + 验证摘要 + 文件结论）。
+            self._record_completion_memory(
+                task,
+                summary,
+                owned_paths,
+                verify_result,
+                iteration=iteration,
+                evidence_ids=completion_refs,
             )
             completed.append(task.task_id)
         current = self.task_manager.load_tasklist(self.tasklist_id)
@@ -2066,12 +2350,20 @@ class LifecycleStageExecutor:
         )
 
     def _task_verify(self, iteration: int, claim: Any) -> StageExecutionResult:
-        return self._execute_tests(
+        result = self._execute_tests(
             iteration,
             {},
             claim=claim,
             purpose="lifecycle-task-verify",
         )
+        # v2.15：任务级验证结果落盘外部记忆，方便后续 fix/续跑按需检索。
+        self._record_verification_memory(
+            claim.task_id,
+            self.test_command,
+            result,
+            purpose="lifecycle-task-verify",
+        )
+        return result
 
     def _run_fix_gateway(
         self,

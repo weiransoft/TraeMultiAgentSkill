@@ -1,7 +1,7 @@
 ---
 name: multi-agent-team
 slug: multi-agent-team
-description: 基于任务类型动态调度到合适的智能体角色（架构师、产品经理、测试专家、独立开发者、UI 设计师）。支持多智能体协作、共识机制、完整项目生命周期管理、规范驱动开发、代码走读审查和项目理解能力。支持中英文双语。v2.4 新增 Karpathy 四大核心原则，v2.5 新增 Cybernetics 工程控制论增强，v2.6 新增 Ponytail 决策梯（少写多余代码）、Autonomous 自主迭代模式、Dynamic Workflows 6 大模式、插件热加载，v2.7 新增 UI/UX 巡检分析与视觉回归测试脚本，v2.7.1 修订 AI 诚实降级、真实语义匹配、双宿主清单同步与 v1 死代码清算，v2.9 新增既有系统理解能力（黑盒 Web 系统反向理解：Playwright 登录 + BFS 遍历 + DB/Redis 只读内省 + 10 节理解文档），v2.9.1 新增 SU 专家详说阶段（SFD：五专家分节撰写并装配 SYSTEM_FUNCTION_DOC.md），v2.9.2 修复 D1（understanding.json 的 meta.run_status 渲染收口即终态，与 run_meta 一致），v2.10 新增方案撰写全流程（业界调研→方案撰写→多角色交叉评审→共识收敛→方案修改闭环），v2.11 新增业务动线分析与页面设计闭环（SU 页面发现→断点检测→漏洞扫描→缺失页面设计→proposal-review 评审→开发→UI/UX 测试），v2.12 新增浏览器端页面功能与视觉测试闭环（操作点细化→六类数据测试集→用例多角色评审→agent-browser/Trae内置浏览器/Chrome DevTools MCP 三宿主逐一执行→全程步骤级记录与阻碍闭环）。
+description: 基于任务类型动态调度到合适的智能体角色（架构师、产品经理、测试专家、独立开发者、UI 设计师）。支持多智能体协作、共识机制、完整项目生命周期管理、规范驱动开发、代码走读审查和项目理解能力。支持中英文双语。v2.4 新增 Karpathy 四大核心原则，v2.5 新增 Cybernetics 工程控制论增强，v2.6 新增 Ponytail 决策梯（少写多余代码）、Autonomous 自主迭代模式、Dynamic Workflows 6 大模式、插件热加载，v2.7 新增 UI/UX 巡检分析与视觉回归测试脚本，v2.7.1 修订 AI 诚实降级、真实语义匹配、双宿主清单同步与 v1 死代码清算，v2.9 新增既有系统理解能力（黑盒 Web 系统反向理解：Playwright 登录 + BFS 遍历 + DB/Redis 只读内省 + 10 节理解文档），v2.9.1 新增 SU 专家详说阶段（SFD：五专家分节撰写并装配 SYSTEM_FUNCTION_DOC.md），v2.9.2 修复 D1（understanding.json 的 meta.run_status 渲染收口即终态，与 run_meta 一致），v2.10 新增方案撰写全流程（业界调研→方案撰写→多角色交叉评审→共识收敛→方案修改闭环），v2.11 新增业务动线分析与页面设计闭环（SU 页面发现→断点检测→漏洞扫描→缺失页面设计→proposal-review 评审→开发→UI/UX 测试），v2.12 新增浏览器端页面功能与视觉测试闭环（操作点细化→六类数据测试集→用例多角色评审→agent-browser/Trae内置浏览器/Chrome DevTools MCP 三宿主逐一执行→全程步骤级记录与阻碍闭环），v2.15 新增子代理上下文隔离与外部记忆（每次调用独立 TaskBrief + brief_id 目录，历史字段/超长字段转存外部记忆 artifact 仅留 memory_id 指针；共享状态 state.json + scratchpad.jsonl + 结构化 artifacts + 确定性检索/工作集；Brief In / Artifact Out 自动回写结果）。
 ---
 # Multi-Agent Team Dispatcher (AI-Enhanced)
 基于任务类型和上下文，自动调度到最合适的智能体角色（架构师、产品经理、测试专家、Solo Coder、UI 设计师）。
@@ -19,6 +19,17 @@ description: 基于任务类型动态调度到合适的智能体角色（架构�
 - 🔄 双宿主清单同步：`sync_manifests.py` CI 校验三份 manifest（skill-manifest.yaml / skills-index.json / claude-code-skill.json）版本与命名一致
 - 🧹 v1 死代码清算：删除 `workflow_engine.py` / `code_map_generator.py` / `test_v2_components.py`，`dispatch/legacy.py` 切换到 `WorkflowEngineV2`
 - 📦 依赖显式化：`requirements.txt` 标注软依赖（playwright / Pillow / sentence-transformers 均为可选）
+
+**v2.15 新增（子代理上下文隔离 + 外部记忆）**:
+- 🧩 子代理独立窄上下文：每次调用生成唯一 `TaskBrief`（`brief_id`）与独立目录 `agents/<brief_id>/`，
+  子代理只接收 objective/scope/验收标准/约束 + 当前任务工作集指针，不再背父会话 700 条历史
+- 🗂️ 外部记忆：共享状态 `state.json` + 追加式 `scratchpad.jsonl` + 结构化 `artifacts/mem-*.json`
+  + 确定性检索/工作集；原子写 + 文件锁 + 路径安全（`scripts/external_memory.py`）
+- ✂️ 历史/超长字段自动转存：`messages`/`history`/`tool_results` 等历史字段永不内联；超长字段
+  转存 `context_blob` artifact，prompt 只留 `memory_id` 指针与字符数；无落盘条件时诚实截断标注
+- 🔁 Brief In / Artifact Out：子代理结果写入 `agent_result` + scratchpad + 共享状态，返回 `memory_id`；
+  适配器、生命周期（`<run_dir>/context`）与 Autonomous（dev/fix/verify）自动接入
+- 🧪 测试：`tests/test_context_isolation_external_memory.py` 19 用例（存储/检索/并发/CLI/简报隔离/适配器/生命周期）
 
 **v2.9 新增（既有系统理解能力 SU）**:
 - 🔍 黑盒 Web 系统反向理解：Playwright 自动登录 + 图式 BFS 页面遍历 + DB/Redis 只读内省 + UI↔API↔DB 三角关联，产出 10 节《系统功能理解文档》
@@ -295,6 +306,8 @@ from trae_agent_dispatch_v2 import main_compat, dispatch_agent_v2
 | `scripts/uiux_analyzer.py` | `--report <json> [--fail-on-high]` | v2.7：UI/UX 巡检报告门禁（可访问性/交互/布局/UX 反模式） |
 | `scripts/visual_regression.py` | `compare --current --baseline-dir --test-id [--step --output --update-baseline]` / `audit --current [--output]` | v2.7：像素级视觉回归对比 / 无基线红色错误巡检 |
 | `scripts/doc_code_consistency_checker.py` | 见 `--help` | v2.8：文档对照代码审查（D1-D6 六维度） |
+| `scripts/external_memory.py` | `--root <state_dir> put/get/search/working-set/scratchpad/state/stats` | v2.15：外部记忆（共享状态 + scratchpad + artifacts + 确定性检索/工作集；`--json` 结构化输出） |
+| `scripts/context_brief.py` | `--agent --task [--root --context-file --context-json]` | v2.15：生成独立任务简报（TaskBrief）与有界 `## 上下文`（宿主 LLM 手动派发子代理时使用） |
 | `scripts/sync_manifests.py` | 直接运行 | 三份清单（skill-manifest.yaml / skills-index.json / claude-code-skill.json）一致性校验 |
 
 ### 典型组合示例
@@ -1612,6 +1625,90 @@ python3 scripts/browser_test_recorder.py --out browser-test-runs run --run-id r1
 - ❌ 执行期篡改功能清单原件"移动球门"（SHA256 锚定，篡改即 FAIL）（v2.14）
 - ❌ suspected_bug 不登记 DEF-* 工单、无回归 run 全 PASS 证据就 close 缺陷（v2.14）
 
+## 子代理上下文隔离与外部记忆（v2.15 新增）
+
+> 完整设计：`docs/dev/CONTEXT_ISOLATION_AND_EXTERNAL_MEMORY.md`
+> 代码：`scripts/external_memory.py`、`scripts/context_brief.py`
+> 集成：`scripts/claude_code_subagent_adapter.py`、`scripts/engineering/lifecycle.py`、`scripts/autonomous/handlers/{dev,fix,verify}_handler.py`
+
+### 为什么需要
+
+长任务如果让单个 agent 背负 700 条历史，或把旧 `tool_result` 全塞进 messages 再让 proxy 截断，
+上下文预算不可控且截断点随机。本方案把"大上下文"拆成两层：
+
+1. **子代理上下文隔离**：每个子代理拿到独立窄上下文（`TaskBrief`）+ 唯一 `brief_id` + 独立目录，
+   共享外部状态文件而不是共享会话历史；
+2. **外部记忆替代全量历史**：完成事项、文件结论、验证结果落到文件；上下文只保留当前任务工作集
+   与 `memory_id` 指针，需要时用工具按需读取。
+
+### 共享状态目录
+
+```text
+<state_dir>/                     # 默认 <project_root>/.gnhf/context/<run_id>/；生命周期 <run_dir>/context/
+├── state.json                   # 共享运行态（revision 单调递增；phase/current_task_id/completed_tasks/last_agent...）
+├── index.json                   # 轻量记忆索引（不含正文，供检索/工作集）
+├── scratchpad.jsonl             # 追加式事件/笔记（seq + fsync）
+├── artifacts/mem-<ts>-<uuid>.json  # 完整记忆内容（原子写：临时文件 + fsync + os.replace）
+└── agents/<brief_id>/           # 每次子代理调用独立上下文（brief.json / brief.md / result.json）
+```
+
+- 显式覆盖：上下文键 `state_dir` / `memory_root`，或环境变量 `MAT_CONTEXT_DIR`。
+- 并发安全：`.lock` 短事务锁（`O_CREAT|O_EXCL`）；`memory_id`/`run_id` 路径穿越严格拒绝。
+- 诚实降级：无 `project_root`/`state_dir` 时不伪造落盘，prompt 内截断并标注"未落盘"。
+
+### 任务简报（TaskBrief）与字段转存规则
+
+- 简报字段：`brief_id` / `agent_type` / `task_id` / `run_id` / `stage` / `iteration` /
+  `objective` / `scope` / `success_criteria` / `constraints` / `working_set` / 精简上下文 / 已转存字段指针。
+- **历史字段永不内联**：`messages` / `history` / `conversation` / `chat_history` / `transcript` /
+  `tool_results` / `tool_calls` / `events` / `previous_outputs` / `all_outputs` / `full_output` /
+  `raw_context` / `outputs` / `prev_results` / `notes_snapshot` / `agent_output` / `records` / `logs`。
+- 超长字段（默认 > 2000 字符）与超总预算（默认 6000 字符）字段转存 `kind=context_blob` artifact，
+  prompt 仅保留 `field -> memory_id（N 字符，shape）`。
+- 工作集默认只包含当前 `task_id` 的记忆（`working_set` 状态过滤）；无 task 时返回最近记录。
+- 子代理结果（`agent_result`）完整输出写入 artifact，追加 scratchpad，更新共享状态，
+  返回 `brief_id` / `memory_id` / `state_dir` / `brief_path`。
+
+### CLI（子代理按需读取 / 写入）
+
+```bash
+# 写入结构化记忆 / 结论 / 验证
+python3 scripts/external_memory.py --root "<state_dir>" put --kind file_conclusion \
+  --title "结论: greet.py" --task-id task-1 --content "greet 返回 hello 前缀" --tags file,conclusion --refs greet.py
+python3 scripts/external_memory.py --root "<state_dir>" scratchpad "已定位根因" --task-id task-1 --role solo_coder
+
+# 检索指针 / 读取详情（默认截断 2000 字符；--max-chars 0 读完整）
+python3 scripts/external_memory.py --root "<state_dir>" search "greet" --limit 5
+python3 scripts/external_memory.py --root "<state_dir>" get mem-... --max-chars 2000
+
+# 当前任务工作集 / 共享状态
+python3 scripts/external_memory.py --root "<state_dir>" working-set --task-id task-1
+python3 scripts/external_memory.py --root "<state_dir>" state --set phase=development
+
+# 手动生成独立任务简报（宿主 LLM 自行派发子代理）
+python3 scripts/context_brief.py --root "<state_dir>" --agent solo-coder --task "实现 greet" --context-file context.json
+```
+
+### 集成行为
+
+| 位置 | 行为 |
+|---|---|
+| `ClaudeCodeSubAgentAdapter._build_agent_prompt` | 统一走 TaskBrief 简报化渲染，保留 `## 上下文` 标题但不再全量 `json.dumps(context)` |
+| `ClaudeCodeSubAgentAdapter.invoke_agent` | 每次调用独立简报；调用后回写 `agent_result` 并返回 `memory_id` 指针 |
+| `host_llm_bridge` 请求 | 只携带 `public_context()` 精简字段（不含历史/超长正文）；完整 prompt 仍写入 `.prompt` 文件 |
+| `LifecycleStageExecutor` | 在 `<run_dir>/context` 维护共享状态；agent 调用、规划产物、任务完成、验证结果自动记录 |
+| Autonomous `DevHandler` / `FixHandler` | 上下文携带 `state_dir=<run_dir>/context`，自动获得简报化与结果回写 |
+| Autonomous `VerifyHandler` | 验证结果同步写入外部记忆并与 `evidence_id` 关联 |
+
+### 绝对禁止（v2.15）
+
+- ❌ 把 `messages`/`history`/`tool_results` 等历史字段内联进子代理 prompt
+- ❌ 子代理依赖父会话记忆推断已完成事项（必须读工作集或按需检索）
+- ❌ 声称已写入外部记忆但未真正落盘或未返回 `memory_id`
+- ❌ 自动删除锁文件或覆盖损坏的索引/状态文件
+- ❌ 在外部记忆保存明文凭据（写入前脱敏）
+- ✅ 证据链与门禁仍以 `engineering/evidence.py` 的 `EvidenceStore` 为唯一真源，外部记忆通过 `evidence_id` 关联
+
 ## 故障排查
 
 ### 角色识别错误
@@ -1641,6 +1738,7 @@ Trae Multi-Agent Dispatcher 提供了：
 - ✅ 浏览器端页面功能与视觉测试闭环（v2.12，操作点细化→六类数据测试集→用例四角色评审→三宿主浏览器执行→步骤级全程记录与阻碍闭环）
 - ✅ 数据校验闭环（v2.13，DC 数据契约→DB 前后只读快照→行级 diff 对照→DR 五类业务规则求值→data_gate 数据门禁）
 - ✅ 功能覆盖驱动测试与缺陷台账（v2.14，FUNC-* 每页功能清单→覆盖矩阵 feature_gate→SHA256 清单锚定→跨 run 缺陷工单状态机与登记闸）
+- ✅ 子代理上下文隔离与外部记忆（v2.15，TaskBrief 简报化 + brief_id 独立目录 + 历史/超长字段转存 artifact + 共享状态/scratchpad/检索工作集 + Brief In/Artifact Out）
 - ✅ Karpathy 四大核心原则强制执行（v2.4）
 - ✅ Cybernetics 工程控制论三环控制（v2.5）
 - ✅ Ponytail 决策梯 + 16 条不可简化红线（v2.6）

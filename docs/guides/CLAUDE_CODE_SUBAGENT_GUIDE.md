@@ -13,7 +13,8 @@
 - ✅ 新增 `claude_code_subagent_adapter.py` 适配器
 - ✅ 自动检测运行环境（Claude Code / Trae IDE）
 - ✅ 提供统一的 subagent 调用接口
-- ✅ 支持降级方案（模拟调用）
+- ✅ 无真实 CLI 时诚实返回错误（v2.7.1 起移除模拟调用；提示词落盘供手动处理）
+- ✅ v2.15：每次调用生成独立任务简报（TaskBrief）并回写外部记忆（Brief In / Artifact Out）
 
 ---
 
@@ -101,13 +102,16 @@ python3 scripts/claude_code_subagent_adapter.py ui-designer "设计登录页面 
 │  ClaudeCodeSubAgentAdapter                      │
 │    ↓                                             │
 │  平台检测                                        │
-│    ├─ Claude Code → 调用 claude 命令             │
-│    ├─ Trae IDE → 使用 DualLayerContextManager  │
-│    └─ Unknown → 模拟调用（降级方案）             │
+│    ├─ Claude Code → 调用 claude 命令（stream-json）│
+│    ├─ Trae IDE → host_llm_bridge 文件协议        │
+│    └─ Unknown → 无可用 subagent：提示词落盘并返回  │
+│                 success=False（不伪装成功）      │
 │    ↓                                             │
-│  SubAgent 执行                                   │
+│  TaskBrief 简报 + 独立 agents/<brief_id>/ 目录   │
 │    ↓                                             │
-│  返回结果                                        │
+│  SubAgent 执行（只读简报与工作集指针）            │
+│    ↓                                             │
+│  结果回写外部记忆 → 返回 memory_id 指针          │
 └─────────────────────────────────────────────────┘
 ```
 
@@ -118,19 +122,26 @@ python3 scripts/claude_code_subagent_adapter.py ui-designer "设计登录页面 
    - 检查 `TRAE_ENV` 或 `TRAE_AGENT_PATH` 环境变量
    - 确定运行平台
 
-2. **构建提示词**
+2. **构建提示词（v2.15 简报化）**
    - 加载角色专属 prompt
-   - 添加 Karpathy 四大核心原则
-   - 注入任务上下文
+   - 添加 Karpathy 四大核心原则与 Ponytail 决策梯
+   - 通过 `context_brief.prepare_agent_context` 生成 `TaskBrief`：
+     - 提取 objective / scope / success_criteria / constraints
+     - `messages` / `history` / `tool_results` 等历史字段与超长字段转存外部记忆，
+       prompt 内只保留 `memory_id` 指针与字符数
+     - 注入当前任务工作集（仅当前 task）与按需读取命令
+   - 每次调用生成唯一 `brief_id`，写入独立目录 `agents/<brief_id>/brief.json|brief.md`
 
 3. **调用 subagent**
-   - Claude Code: 使用 `claude` 命令
-   - Trae IDE: 使用 `DualLayerContextManager`
-   - 未知平台：保存到日志文件（降级）
+   - Claude Code: 使用 `claude` 命令（prompt 经 stdin 传入，非交互 stream-json）
+   - Trae IDE: 使用 `host_llm_bridge` 文件协议（请求只携带精简上下文，不含父历史）
+   - 未知平台：保存提示词到日志文件并返回 `success=False`（不模拟成功）
 
-4. **处理结果**
-   - 成功：输出结果并更新任务状态
-   - 失败：记录错误并提供降级方案
+4. **处理结果（Brief In / Artifact Out）**
+   - 成功：完整输出写入 `kind=agent_result` artifact，追加 scratchpad，
+     更新共享状态 `last_agent/last_memory_id`，写入 `agents/<brief_id>/result.json`
+   - 返回结果附带 `brief_id` / `memory_id` / `state_dir`（无存储时仅 `brief_id`）
+   - 失败：同样记录失败上下文，供后续 fix/续跑按需检索
 
 ---
 
@@ -162,7 +173,7 @@ which claude
 claude <prompt>
 ```
 
-如果 claude 命令不可用，系统会自动降级到模拟模式。
+如果 claude 命令不可用，系统不会模拟成功：提示词会写入 `logs/subagent_call_*.txt`，并返回 `success=False`（v2.7.1+ 诚实降级）。
 
 ---
 
@@ -372,7 +383,74 @@ task = """
 
 ---
 
+## 子代理上下文隔离与外部记忆（v2.15 新增）
+
+> 设计文档：`docs/dev/CONTEXT_ISOLATION_AND_EXTERNAL_MEMORY.md`
+
+### 核心契约（所有角色子代理必须遵守）
+
+1. **简报进**：只使用 prompt 中的「任务简报（Task Brief）」、工作集指针和精简上下文；
+   **不要假设父会话历史可见**。历史字段已被转存为 `context_blob` artifact。
+2. **按需读取**：需要细节时调用外部记忆 CLI（`<state_dir>` 即 prompt 中的共享状态目录）：
+
+```bash
+# 检索记忆指针（只返回轻量指针）
+python3 scripts/external_memory.py --root "<state_dir>" search "关键词" --limit 5
+# 按 memory_id 读取（默认截断 2000 字符；--max-chars 0 读完整）
+python3 scripts/external_memory.py --root "<state_dir>" get <memory_id>
+# 当前任务工作集
+python3 scripts/external_memory.py --root "<state_dir>" working-set --task-id <task_id>
+```
+
+3. **工件出**：完成事项、文件结论、验证结果写入共享状态（`external_memory.py` 的
+   `put` / `scratchpad`，或参考 `record_completion` / `record_file_conclusion` /
+   `record_verification` 的字段约定），并在最终输出中给出 `memory_id` 或文件路径。
+4. **不得伪造落盘**：若 prompt 表明本次未启用外部记忆（无 `state_dir`），输出中必须
+   说明未持久化，不能声称已写入共享状态。
+
+### 共享状态目录布局
+
+```text
+<state_dir>/
+├── state.json             # 共享运行态（phase / current_task_id / completed_tasks / last_agent ...）
+├── index.json             # 轻量记忆索引（不含正文）
+├── scratchpad.jsonl       # 追加式事件/笔记
+├── artifacts/mem-*.json   # 完整记忆内容（原子写入）
+└── agents/<brief_id>/     # 每次子代理调用独立简报与结果（互不污染）
+    ├── brief.json / brief.md
+    └── result.json
+```
+
+默认目录：`<project_root>/.gnhf/context/<run_id>/`；生命周期模式使用
+`<run_dir>/context/`；可用 `state_dir` / `memory_root` 上下文键或环境变量
+`MAT_CONTEXT_DIR` 显式覆盖。
+
+### 何时不内联
+
+- `messages` / `history` / `conversation` / `chat_history` / `transcript` /
+  `tool_results` / `tool_calls` / `events` / `previous_outputs` / `all_outputs` /
+  `full_output` / `raw_context` / `outputs` 等历史字段永不内联。
+- 单字段序列化超过 `context_brief_max_field_chars`（默认 2000）转存外部记忆。
+- 精简上下文 JSON 总预算默认 6000 字符（`context_brief_max_chars` 可覆盖）。
+
+### 手动构建简报（宿主 LLM 自行派发子代理时）
+
+```bash
+python3 scripts/context_brief.py --root .gnhf/context --agent solo-coder \
+  --task "实现 greet 函数" --context-file context.json
+```
+
+---
+
 ## 版本历史
+
+### v2.15 (2026-12-19)
+- ✅ 每次子代理调用生成独立 TaskBrief（brief_id + `agents/<brief_id>/`），窄上下文隔离
+- ✅ 历史字段与超长字段自动转存外部记忆 artifact，prompt 仅保留 memory_id 指针与按需读取命令
+- ✅ 新增 `scripts/external_memory.py`：共享状态、追加式 scratchpad、结构化 artifact、确定性检索与工作集、CLI
+- ✅ Brief In / Artifact Out：`invoke_agent` 结果自动回写 `agent_result` / scratchpad / 状态并返回 `memory_id`
+- ✅ 生命周期与 Autonomous 自动接入 `<run_dir>/context` 共享状态
+- ✅ host_llm_bridge 请求只携带精简上下文（不含父会话历史）
 
 ### v2.6 (2026-06-17)
 - ✅ 新增 Ponytail 决策梯注入（参数化，线程安全）
@@ -443,5 +521,5 @@ task = """
 
 ---
 
-**最后更新**: 2026-06-17
+**最后更新**: 2026-12-19
 **作者**: Claw Team

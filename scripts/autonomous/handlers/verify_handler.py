@@ -491,7 +491,7 @@ class VerifyHandler(StageHandler):
         """写入测试证据；未配置 store 的旧测试环境返回 None。"""
         if store is None:
             return None
-        return store.record_test(
+        record = store.record_test(
             status,
             task_id=task_id,
             attempt_id=attempt_id,
@@ -508,6 +508,35 @@ class VerifyHandler(StageHandler):
             error_type=error_type,
             metadata=metadata or {},
         )
+        # v2.15：验证结果同步写入外部记忆（<run_dir>/context），后续 fix/续跑
+        # 可按需检索；证据链仍以 EvidenceStore 为唯一真源。
+        run_dir = getattr(store, "run_dir", None)
+        # 仅接受真实路径类型，避免测试替身/MagicMock 的假 run_dir 被拼成磁盘路径。
+        if isinstance(run_dir, (str, Path)) and str(run_dir):
+            try:
+                from external_memory import ExternalMemoryStore
+
+                raw_run_id = getattr(store, "run_id", "") or getattr(iter_ctx, "run_id", "")
+                run_id_value = raw_run_id if isinstance(raw_run_id, str) else ""
+                memory = ExternalMemoryStore(
+                    Path(run_dir) / "context",
+                    run_id=run_id_value,
+                )
+                memory.record_verification(
+                    task_id,
+                    command,
+                    status,
+                    summary=summary,
+                    evidence_id=record.evidence_id if record is not None else "",
+                    returncode=returncode,
+                    tags=["autonomous", getattr(store, "run_id", "")],
+                    metadata={"purpose": "verify", "iter_index": getattr(iter_ctx, "iter_index", 0)},
+                )
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "外部记忆写回验证结果失败（不影响证据链）：%s", exc
+                )
+        return record
 
     def _builtin_security_check(self, worktree: Path) -> list:
         """内置安全检查：扫描敏感关键词。

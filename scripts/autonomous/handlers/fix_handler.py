@@ -236,6 +236,15 @@ class FixHandler(StageHandler):
             "no_commit": True,
             "no_push": True,
         }
+        # v2.15：共享状态目录 = <run_dir>/context；适配器据此生成任务简报、
+        # 读取当前任务工作集并回写 agent_result/scratchpad。
+        evidence_store = getattr(iter_ctx, "evidence_store", None)
+        run_dir = getattr(evidence_store, "run_dir", None) if evidence_store is not None else None
+        # 仅接受真实路径类型，避免测试替身/MagicMock 的假 run_dir 被拼成磁盘路径。
+        from pathlib import Path
+
+        if isinstance(run_dir, (str, Path)) and str(run_dir):
+            extra_context["state_dir"] = str(Path(run_dir) / "context")
         result = _invoke_claude_code_detailed(
             agent_type="solo_coder",
             task=fix_task,

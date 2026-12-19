@@ -1,6 +1,41 @@
 # Trae Multi-Agent Skill
 
-🎭 Dynamically dispatches to appropriate agent roles (Architect, Product Manager, Test Expert, Solo Coder, UI Designer) based on task type. Supports multi-agent collaboration, consensus mechanism, complete project lifecycle management, specification-driven development, code map generation, project understanding, and Karpathy's Four Core Principles enforcement. Supports Chinese-English bilingual. v2.5 adds Cybernetics engineering cybernetics, v2.6 adds Ponytail Decision Ladder (less redundant code), Autonomous iteration mode, Dynamic Workflows 6 modes, Plugin hot-reload, v2.7 adds UI/UX audit analysis and visual regression testing scripts. v2.7.1 revises AI honest degradation, real semantic matching, dual-host manifest sync, and v1 dead code cleanup. v2.9 adds System Understanding (SU) — fully read-only reverse engineering of black-box web systems. v2.9.1 adds the SU third phase "Expert Detailed Doc" (SFD) — five experts author sections that are assembled into SYSTEM_FUNCTION_DOC.md.
+🎭 Dynamically dispatches to appropriate agent roles (Architect, Product Manager, Test Expert, Solo Coder, UI Designer) based on task type. Supports multi-agent collaboration, consensus mechanism, complete project lifecycle management, specification-driven development, code map generation, project understanding, and Karpathy's Four Core Principles enforcement. Supports Chinese-English bilingual. v2.5 adds Cybernetics engineering cybernetics, v2.6 adds Ponytail Decision Ladder (less redundant code), Autonomous iteration mode, Dynamic Workflows 6 modes, Plugin hot-reload, v2.7 adds UI/UX audit analysis and visual regression testing scripts. v2.7.1 revises AI honest degradation, real semantic matching, dual-host manifest sync, and v1 dead code cleanup. v2.9 adds System Understanding (SU) — fully read-only reverse engineering of black-box web systems. v2.9.1 adds the SU third phase "Expert Detailed Doc" (SFD) — five experts author sections that are assembled into SYSTEM_FUNCTION_DOC.md. v2.15 adds SubAgent Context Isolation + External Memory (per-invocation TaskBrief with unique brief_id/isolated directory; history/oversized fields externalized to artifacts with memory_id pointers; shared state + append-only scratchpad + deterministic retrieval/working set; Brief In / Artifact Out result write-back).
+
+## 🎉 December 2026 Latest Updates (v2.15)
+
+> Solves two long-task failures: a single agent carrying 700 history items, and old tool_result messages dumped into the prompt only to be truncated by a proxy.
+
+- ✅ **SubAgent Context Isolation (TaskBrief)**
+  - Every invocation gets a unique `brief_id` and isolated directory `agents/<brief_id>/brief.json|brief.md|result.json`
+  - Brief contains only objective / scope / success criteria / constraints / current-task working-set pointers / compact inline context
+  - Sub-agents must not assume parent conversation history is visible
+
+- ✅ **External Memory (scratchpad / artifacts / retrieval)**
+  - `scripts/external_memory.py`: shared state `state.json` + append-only `scratchpad.jsonl` + structured `artifacts/mem-*.json` + lightweight index
+  - Deterministic `search`, bounded on-demand `get` (default 2000 chars, `--max-chars 0` for full), current-task `working-set`
+  - Atomic writes (temp file + fsync + `os.replace`) + `.lock` short transaction lock + `memory_id`/`run_id` path traversal validation
+  - Sanitization before persisting (reuses evidence-layer `sanitize_text`)
+
+- ✅ **History / oversized field externalization**
+  - History fields (`messages`, `history`, `conversation`, `chat_history`, `transcript`, `tool_results`, `tool_calls`, `events`, `previous_outputs`, `all_outputs`, `full_output`, `raw_context`, `outputs`, etc.) are never inlined
+  - Fields > 2000 chars or exceeding the 6000-char context budget are stored as `context_blob` artifacts; the prompt keeps only `field -> memory_id (N chars, shape)`
+  - When no `state_dir`/`project_root` is available, degradation is honest: truncated and marked "not persisted"
+
+- ✅ **Brief In / Artifact Out**
+  - After `invoke_agent`, the full output is stored as `agent_result` artifact, appended to scratchpad, and reflected in shared state (`last_agent` / `last_memory_id`)
+  - Result returns `brief_id` / `memory_id` / `state_dir` / `brief_path`; parent context keeps pointers only
+  - Automatically wired into the adapter, `LifecycleStageExecutor` (`<run_dir>/context`, including planning docs / completions / verification), and Autonomous `dev/fix/verify`
+  - `host_llm_bridge` requests carry compact context only (no parent history in `request_*.json`)
+
+- ✅ **CLI tools**
+  - `scripts/external_memory.py --root <state_dir> put/get/search/working-set/scratchpad/state/stats`
+  - `scripts/context_brief.py --agent <role> --task <text> [--context-file context.json]`
+  - Full design: [docs/dev/CONTEXT_ISOLATION_AND_EXTERNAL_MEMORY.md](docs/dev/CONTEXT_ISOLATION_AND_EXTERNAL_MEMORY.md)
+
+- ✅ **Tests (v2.15)**
+  - `scripts/tests/test_context_isolation_external_memory.py`: 19 cases covering storage/retrieval/truncation/concurrency/CLI/brief isolation/honest degradation/result write-back/adapter subprocess protocol/lifecycle integration
+  - Existing adapter + lifecycle fusion regression: 135 passed
 
 ## 🎉 September 2026 Latest Updates (v2.9.2)
 
@@ -281,6 +316,22 @@ Each role is equipped with complete work rules and quality standards:
 - Unified interface for Claude Code / Trae IDE subagent invocation
 - Auto platform detection via environment variables
 - Generic fallback for unknown platforms
+
+### SubAgent Context Isolation & External Memory (v2.15)
+
+Large tasks are split into narrow-context sub-agents with shared external state files instead of carrying full history in one conversation:
+
+- **TaskBrief** (`scripts/context_brief.py`): unique `brief_id` + isolated `agents/<brief_id>/` directory per invocation; carries only objective / scope / acceptance criteria / constraints / working-set pointers
+- **External memory** (`scripts/external_memory.py`): shared state `state.json`, append-only `scratchpad.jsonl`, structured `artifacts/mem-*.json`, deterministic `search`, bounded on-demand `get`, current-task `working-set`
+- **Automatic externalization**: history fields (`messages` / `history` / `tool_results` / ...) are never inlined; oversized fields are stored as `context_blob` artifacts with only `memory_id` pointers left in the prompt
+- **Brief In / Artifact Out**: sub-agent results are written to `agent_result` + scratchpad + shared state and referenced by `memory_id`; adapter, lifecycle, and Autonomous handlers are wired automatically
+- **On-demand reading**:
+
+```bash
+python3 scripts/external_memory.py --root .gnhf/context working-set --task-id task-1
+python3 scripts/external_memory.py --root .gnhf/context search "greet" --limit 5
+python3 scripts/external_memory.py --root .gnhf/context get mem-... --max-chars 2000
+```
 
 ### UI/UX Audit and Visual Regression (v2.7)
 

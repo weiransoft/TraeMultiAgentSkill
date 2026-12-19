@@ -3,6 +3,69 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.15.0] - 2026-12-19
+
+### Added
+
+#### v2.15 — 子代理上下文隔离与外部记忆（TaskBrief → 共享状态 → Brief In / Artifact Out）
+
+- **外部记忆存储** `scripts/external_memory.py`：
+  - 共享状态 `state.json`（`revision` 单调递增；`phase` / `current_task_id` / `completed_tasks` /
+    `last_agent` / `last_verification` / `last_file_conclusion`）
+  - 追加式 `scratchpad.jsonl`（锁内分配 `seq` + `fsync`）
+  - 结构化 `artifacts/mem-*.json`（完整内容）+ 轻量 `index.json`（不含正文）
+  - 确定性检索 `search`（标题/标签/摘要词元重叠打分，中英文可复现）、按需读取 `get`
+    （默认截断 2000 字符并标注，`max_chars=0` 显式读完整）、当前任务工作集 `working_set`
+  - 原子写（唯一临时文件 + fsync + `os.replace`）+ `.lock`（`O_CREAT|O_EXCL` 带超时）；
+    `memory_id` / `run_id` 路径穿越校验；写入前复用 `engineering.evidence.sanitize_text` 脱敏
+  - CLI：`put` / `get` / `search` / `working-set` / `scratchpad` / `state` / `stats`
+    （默认 Markdown、`--json` 结构化输出）
+- **任务简报与独立上下文** `scripts/context_brief.py`：
+  - `TaskBrief`：`brief_id` / `agent_type` / `task_id` / `run_id` / `stage` / `iteration` /
+    `objective` / `scope` / `success_criteria` / `constraints` / `working_set` /
+    `context_fields` / `omitted_fields`
+  - 历史字段（`messages` / `history` / `conversation` / `chat_history` / `transcript` /
+    `tool_results` / `tool_calls` / `events` / `previous_outputs` / `all_outputs` /
+    `full_output` / `raw_context` / `outputs` / `prev_results` / `notes_snapshot` /
+    `agent_output` / `records` / `logs`）永不内联
+  - 单字段 > 2000 字符或超总预算 6000 字符 → 转存 `kind=context_blob` artifact，
+    prompt 仅保留 `field -> memory_id（N 字符，shape）`
+  - 每次调用独立目录 `agents/<brief_id>/`（`brief.json` / `brief.md`；结果回写 `result.json`）
+  - 无 `state_dir` / 可用 `project_root` 时诚实降级：截断并标注"未落盘"，不伪造持久化
+  - `ingest_agent_result`：`agent_result` artifact + scratchpad + 共享状态更新
+  - CLI：`python3 scripts/context_brief.py --agent <role> --task <text> [--context-file ...]`
+- **适配器与桥接集成**：
+  - `ClaudeCodeSubAgentAdapter._build_agent_prompt` 改走 TaskBrief 简报化渲染（保留 `## 上下文` 标题）；
+    `invoke_agent` 每次准备独立简报，调用后回写外部记忆并返回 `brief_id` / `memory_id` /
+    `state_dir` / `brief_path`
+  - `host_llm_bridge` 请求只携带 `public_context()` 精简上下文（不含父会话历史/超长正文）
+  - 无真实 subagent 时仍诚实返回 `success=False`，不再伪装成功
+- **生命周期集成** `scripts/engineering/lifecycle.py`：
+  - 在 `<run_dir>/context` 初始化共享状态（位于 `.gnhf/runs` 下被 gitignore 与归属检查排除）
+  - `_invoke_agent` 传递 `state_dir` 并回写 `agent_result`、更新 `phase/current_agent/current_task_id`
+  - 规划阶段产出记录 `file_conclusion`（路径/sha256/`evidence_id`）；任务完成记录
+    `completion` + 受影响文件结论；任务级与运行级测试记录 `verification`
+- **Autonomous 集成**：
+  - `DevHandler` / `FixHandler` 上下文携带 `state_dir=<run_dir>/context`
+  - `VerifyHandler._record_test_evidence` 同步写外部记忆 `verification`（与 `evidence_id` 关联）
+- **文档**：
+  - 新增设计文档 `docs/dev/CONTEXT_ISOLATION_AND_EXTERNAL_MEMORY.md`
+  - 更新 `SKILL.md`、`README.md`、`README_EN.md`、`docs/guides/CLAUDE_CODE_SUBAGENT_GUIDE.md`
+    （修正历史"模拟调用"过时描述）、`.claude/agents/*.md` 全部 5 角色补充 v2.15 上下文契约
+  - 三份 manifest（skill-manifest.yaml / skills-index.json / claude-code-skill.json）
+    版本 2.14.0 → 2.15.0，新增 v2.15 能力声明与关键词
+- **测试** `scripts/tests/test_context_isolation_external_memory.py`：19 用例全绿
+  （存储读写/截断/完成-验证-文件结论/scratchpad/检索过滤/工作集隔离/状态版本/路径安全/
+  并发写入/CLI 往返/700 条历史简报化/独立目录/工作集持久化/超长字段转存/诚实降级/
+  结果回写/适配器 prompt 简报化/真实子进程 invoke_agent/生命周期集成）
+  既有适配器与生命周期融合回归 135 passed
+
+### Changed
+
+- `ClaudeCodeSubAgentAdapter._build_agent_prompt` 兼容旧签名，内部委托 `_prepare_prompt`；
+  `_invoke_via_claude_code` / `_invoke_via_host_llm` 支持可选 `prompt`/`prepared` 参数（旧调用不变）
+- 无 `state_dir` 且无可用 `project_root` 时不再整体 `json.dumps(context)`，改为有界截断 + 明确省略标记
+
 ## [2.14.0] - 2026-10-16
 
 ### Added

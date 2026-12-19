@@ -88,25 +88,63 @@ class ClaudeCodeSubAgentAdapter:
         Returns:
             Dict: 执行结果
         """
+        # v2.15：每次子代理调用生成独立任务简报（brief_id + 独立目录），
+        # 不再把父上下文中的历史字段/超长字段原样 json.dumps 进 prompt。
+        prompt, prepared = self._prepare_prompt(agent_type, task, context)
+
         if self.platform == 'host_llm':
             # v2.8.4：Trae 环境通过文件协议桥接宿主 LLM 的 Task 工具
-            return self._invoke_via_host_llm(agent_type, task, context)
+            result = self._invoke_via_host_llm(
+                agent_type, task, context, prompt=prompt, prepared=prepared
+            )
         elif self.platform == 'claude_code':
-            return self._invoke_via_claude_code(agent_type, task, context)
+            result = self._invoke_via_claude_code(
+                agent_type, task, context, prompt=prompt, prepared=prepared
+            )
         else:
             # 未知平台，尝试使用通用方法
-            return self._invoke_generic(agent_type, task, context)
+            result = self._invoke_generic(agent_type, task, context)
+
+        # Brief In / Artifact Out：结果写入外部记忆，返回 memory_id 指针。
+        if prepared is not None and isinstance(result, dict):
+            result["brief_id"] = prepared.brief_id
+            try:
+                from context_brief import ingest_agent_result
+
+                pointer = ingest_agent_result(
+                    prepared, result, agent_type=agent_type, task=task
+                )
+            except Exception:
+                # 外部记忆写入失败不得伪装成功；保留 brief_id 供审计，
+                # 但明确不返回 memory_id。
+                pointer = None
+            if pointer:
+                result["memory_id"] = pointer["memory_id"]
+                result["state_dir"] = prepared.state_dir
+            if prepared.brief_path:
+                result["brief_path"] = prepared.brief_path
+        return result
     
     def _invoke_via_claude_code(self, agent_type: str, task: str, 
-                               context: Optional[Dict] = None) -> Dict[str, Any]:
+                               context: Optional[Dict] = None,
+                               prompt: Optional[str] = None,
+                               prepared: Any = None) -> Dict[str, Any]:
         """
         通过 Claude Code 调用 subagent
         
         使用 claude 命令的 subagent 功能
+
+        Args:
+            agent_type: agent 类型
+            task: 任务描述
+            context: 上下文信息
+            prompt: 已由 invoke_agent 构建的完整提示词（可选）
+            prepared: invoke_agent 构建的任务简报对象（可选，仅用于审计）
         """
+        del prepared  # 结果回写由 invoke_agent 统一处理，这里只消费 prompt
         try:
-            # 构建 subagent 提示词
-            agent_prompt = self._build_agent_prompt(agent_type, task, context)
+            # 构建 subagent 提示词（直接调用本方法时仍兼容旧签名的内部构建）
+            agent_prompt = prompt or self._build_agent_prompt(agent_type, task, context)
 
             # 方案 1: 使用 argv + stdin 调用 claude，绝不能把 objective、
             # PRD 或失败输出拼进 shell 字符串。历史实现使用双引号 echo，
@@ -426,7 +464,9 @@ class ClaudeCodeSubAgentAdapter:
             pass
     
     def _invoke_via_host_llm(self, agent_type: str, task: str,
-                            context: Optional[Dict] = None) -> Dict[str, Any]:
+                            context: Optional[Dict] = None,
+                            prompt: Optional[str] = None,
+                            prepared: Any = None) -> Dict[str, Any]:
         """通过宿主 LLM 桥接协议调用 SubAgent（v2.8.4 新增）
 
         在 Trae IDE 环境中，Python 脚本无法直接调用宿主 LLM 的 Task 工具。
@@ -454,16 +494,24 @@ class ClaudeCodeSubAgentAdapter:
             from host_llm_bridge import HostLLMBridge
 
             bridge = HostLLMBridge()
-            prompt = self._build_agent_prompt(agent_type, task, context)
+            prompt_text = prompt or self._build_agent_prompt(agent_type, task, context)
 
             # 从 context 读取超时配置，默认 600 秒（架构师审查 P4.2）
             timeout = 600
             if context and isinstance(context, dict):
                 timeout = context.get('timeout_seconds', 600)
 
+            # v2.15：桥接请求只携带精简上下文（简报字段 + 工作集指针 +
+            # memory_id），不把父会话历史写入 request_*.json。
+            if prepared is not None:
+                bridge_context = prepared.public_context()
+                bridge_context["timeout_seconds"] = timeout
+            else:
+                bridge_context = context
+
             # 创建调度请求（写入文件 + protocol.marker）
             request_id = bridge.create_request(
-                agent_type, task, context, prompt, timeout_seconds=timeout
+                agent_type, task, bridge_context, prompt_text, timeout_seconds=timeout
             )
 
             # 轮询等待结果文件
@@ -517,13 +565,12 @@ class ClaudeCodeSubAgentAdapter:
     
     def _build_agent_prompt(self, agent_type: str, task: str,
                            context: Optional[Dict] = None) -> str:
-        """构建 agent 提示词（v2 修订：按角色注入 Ponytail 决策梯）。
+        """构建 agent 提示词（v2.15：任务简报化 + 独立上下文）。
 
-        v2 核心变更：
-        - 参数化注入决策梯（非改私有字段，线程安全）
-        - 优先使用 context 中的 ponytail_decision_ladder（由 DevHandler/Legacy 注入）
-        - 兜底：从 context 中的 _ponytail_engine 按角色生成
-        - 决策梯作为 Karpathy Simplicity First 的可执行步骤，不替换 Karpathy 原则
+        保留旧签名供测试与调用方使用；内部委托 _prepare_prompt。
+        与 v2 的差异：context 不再整体 json.dumps 进 prompt，而是通过
+        context_brief.prepare_agent_context 生成有界任务简报，历史字段与
+        超长字段转存外部记忆，仅保留 memory_id 指针与按需读取命令。
 
         Args:
             agent_type: agent 类型
@@ -533,10 +580,19 @@ class ClaudeCodeSubAgentAdapter:
         Returns:
             str: 完整的提示词
         """
+        return self._prepare_prompt(agent_type, task, context)[0]
+
+    def _prepare_prompt(self, agent_type: str, task: str,
+                        context: Optional[Dict] = None) -> Tuple[str, Any]:
+        """构建提示词并返回本次调用的独立任务简报对象。
+
+        Returns:
+            Tuple[str, Any]: (完整提示词, PreparedContext | None)
+        """
         # 加载角色定义
         role_prompt = self._get_role_prompt(agent_type)
 
-        # 【新增】按角色注入决策梯（参数化，非改私有字段，线程安全）
+        # 按角色注入决策梯（参数化，非改私有字段，线程安全）
         # 优先级：context['ponytail_decision_ladder'] > context['_ponytail_engine'] > 空
         ponytail_injection = ""
         if context and isinstance(context, dict):
@@ -573,17 +629,48 @@ class ClaudeCodeSubAgentAdapter:
 
 3. 如果有不确定的地方，请先澄清再继续。
 
+4. 只依赖本简报与工作集指针；需要历史细节时按需读取共享记忆，
+   不要把父会话历史当作已可见内容；完成事项/文件结论/验证结果写回共享状态。
+
 {ponytail_injection}
 """
+        prepared = None
         if context:
-            # 【修复】context 中可能包含非 JSON 序列化对象（如 _ponytail_engine），
-            # 使用 default=str 兜底，避免 TypeError 中断 prompt 构建
-            prompt += (
-                f"\n## 上下文\n"
-                f"{json.dumps(context, indent=2, ensure_ascii=False, default=str)}\n"
-            )
+            # v2.15：任务简报化 + 外部记忆；每次调用独立 brief_id/目录。
+            try:
+                from context_brief import prepare_agent_context
 
-        return prompt
+                prepared = prepare_agent_context(agent_type, task, context)
+                prompt += f"\n## 上下文\n\n{prepared.prompt_context}\n"
+            except Exception as exc:
+                # 简报生成失败时诚实降级为有界截断 JSON，避免 prompt 无界膨胀。
+                try:
+                    safe_context = {
+                        key: value
+                        for key, value in context.items()
+                        if not str(key).startswith('_')
+                    }
+                    serialized = json.dumps(
+                        safe_context,
+                        indent=2,
+                        ensure_ascii=False,
+                        default=str,
+                    )
+                except Exception:
+                    serialized = str(context)
+                max_chars = 6000
+                if len(serialized) > max_chars:
+                    serialized = (
+                        serialized[:max_chars]
+                        + '\n...[上下文已截断，共 %d 字符]' % len(serialized)
+                    )
+                prompt += (
+                    f"\n## 上下文\n"
+                    f"（任务简报生成失败：{type(exc).__name__}: {exc}；以下为截断上下文）\n"
+                    f"{serialized}\n"
+                )
+
+        return prompt, prepared
     
     def _get_role_prompt(self, agent_type: str) -> str:
         """

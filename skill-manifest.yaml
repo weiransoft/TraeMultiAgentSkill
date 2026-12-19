@@ -1,12 +1,16 @@
 name: multi-agent-team
-version: 2.14.0
+version: 2.15.0
 description: |
-  Trae 多智能体协作技能（AI 增强版 + 长程 Agent 支持 + Karpathy 原则 + Cybernetics 工程控制论 + Ponytail 决策梯 + Autonomous 自主编排 + UI/UX 巡检与视觉回归 + SU 既有系统理解 + SFD 专家详说 + v2.10 方案撰写全流程 + v2.11 业务动线分析与页面设计闭环 + v2.12 浏览器端页面功能与视觉测试闭环 + v2.13 数据校验闭环 + v2.14 功能覆盖驱动测试与缺陷台账）
+  Trae 多智能体协作技能（AI 增强版 + 长程 Agent 支持 + Karpathy 原则 + Cybernetics 工程控制论 + Ponytail 决策梯 + Autonomous 自主编排 + UI/UX 巡检与视觉回归 + SU 既有系统理解 + SFD 专家详说 + v2.10 方案撰写全流程 + v2.11 业务动线分析与页面设计闭环 + v2.12 浏览器端页面功能与视觉测试闭环 + v2.13 数据校验闭环 + v2.14 功能覆盖驱动测试与缺陷台账 + v2.15 子代理上下文隔离与外部记忆）
   
   基于双层动态上下文管理架构和大模型 AI 助手能力，实现智能体之间的高效协作。
   支持产品、架构、开发、测试等多种角色的智能调度和工作流编排。
   
   核心特性：
+  - v2.15 子代理上下文隔离：每次子代理调用生成独立 TaskBrief（brief_id + agents/<brief_id>/ 独立目录），不再把父会话 700 条历史整体 json.dumps 进 prompt
+  - v2.15 外部记忆：共享状态 state.json + 追加式 scratchpad.jsonl + 结构化 artifacts + 确定性检索/工作集（scripts/external_memory.py，原子写 + 文件锁 + 路径安全）
+  - v2.15 历史/超长字段自动转存：messages/history/tool_results 等历史字段永不内联，超长字段转存 artifact 并仅保留 memory_id 指针与按需读取命令
+  - v2.15 Brief In / Artifact Out：子代理结果回写外部记忆并更新共享状态，父上下文只保留 memory_id，适配器/生命周期/自主模式自动接入
   - v2.14 功能清单驱动：page-feature-inventory.json 每页功能项（FUNC-*，kind=interactive/form/display/nav/branch），evidence 强制文件:行号
   - v2.14 覆盖矩阵门禁（feature_gate）：FUNC × 用例关联现算覆盖，interactive/form 任一未覆盖 → 整体 FAIL；清单 SHA256 锚定防篡改
   - v2.14 缺陷台账（defects.json 跨 run 全局）：信号(error --suspected-bug)→工单(defect add)→修复(--commit)→回归 run 核对→close/reopen 状态机
@@ -88,6 +92,9 @@ ai_capabilities:
   v2_13_rule_engine: true          # 脚本层（data_rules.py 五类规则 + 受限表达式求值）
   v2_13_readonly_db_probe: true    # 脚本层（db_probe.py 只读快照，复用 su ReadOnlyGuard）
   v2_13_data_gate: true            # 脚本层（dc-check/rule 断言 + data_gate 数据门禁）
+  v2_15_subagent_context_isolation: true # 脚本层（TaskBrief + 独立 brief_id/目录 + 历史字段剥离）
+  v2_15_external_memory: true      # 脚本层（scratchpad + artifacts + 共享状态 + 检索/工作集）
+  v2_15_brief_in_artifact_out: true # 脚本层（子代理结果回写 memory_id 指针）
 
 capabilities:
   - name: product-manager

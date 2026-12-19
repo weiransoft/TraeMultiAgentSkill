@@ -28,3 +28,9 @@ UI设计、界面设计、前端设计、视觉设计、UI/UX、UI原型、界�
 - 交付前自检：运行 UI/UX 巡检（scripts/uiux_analyzer.py）检查可访问性（WCAG AA 对比度）、交互质量（最小可点击区域 ≥44px）、布局响应式、UX 反模式
 - 输出设计稿包含：设计方向、色彩体系、字体层级、组件规范、间距体系
 - 参考 UI_DESIGN_TEMPLATE，确保设计可落地为前端代码
+
+## 上下文契约（v2.15 子代理隔离与外部记忆）
+- 只使用 prompt 中的任务简报（Task Brief）、当前任务工作集指针与精简上下文；**不要假设父会话历史可见**
+- 历史字段与超长字段已转存外部记忆，需要细节时按需读取：`python3 scripts/external_memory.py --root "<state_dir>" get <memory_id>` / `search "<关键词>"`
+- 设计结论、文件结论写入共享状态，并在最终输出给出 `memory_id` 或文件路径
+- 若 prompt 未提供 `state_dir`，说明本次未启用落盘，不得声称已写入共享记忆

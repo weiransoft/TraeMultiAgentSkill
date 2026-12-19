@@ -1,6 +1,41 @@
 # Trae Multi-Agent Skill
 
-🎭 基于任务类型动态调度到合适的智能体角色（架构师、产品经理、测试专家、独立开发者、UI 设计师）。支持多智能体协作、共识机制、完整项目生命周期管理、规范驱动开发、代码地图生成、项目理解能力和 UI 设计能力。支持中英文双语。v2.6 新增 Ponytail 决策梯（少写多余代码）、Autonomous 自主迭代模式、Dynamic Workflows 6 大模式、插件热加载，v2.7 新增 UI/UX 巡检分析与视觉回归测试脚本，v2.7.1 修订 AI 诚实降级、真实语义匹配、双宿主清单同步与 v1 死代码清算，v2.8 新增八阶段工作流+文档对照代码审查（六大维度 D1-D6），v2.8.1 八阶段整体构建为一个 Loop（WorkflowLoopController + RollbackStrategy 回退策略），v2.9 新增既有系统理解能力（SU）——黑盒 Web 系统全只读反向理解，v2.9.1 新增 SU 第三阶段"专家详说"（SFD）——五专家分节撰写并装配《系统功能详说文档》；v2.9.2 修复 D1：understanding.json 的 meta.run_status 渲染收口即终态，与 run_meta 一致；v2.10 新增方案撰写全流程——业界调研+四角色交叉评审+共识收敛闭环；v2.11 新增业务动线分析与页面设计闭环——SU 页面发现→5 类断点检测+5 类漏洞扫描→缺失页面 GAP-DESIGN 9 段式设计→多角色评审→执行开发→UI/UX 视觉测试；v2.12 新增浏览器端页面功能与视觉测试闭环——操作点细化→六类数据测试集→用例四角色评审→三宿主（agent-browser / Trae 内置浏览器 / Chrome DevTools MCP）逐一执行→步骤级全程记录与阻碍闭环；v2.13 数据校验闭环——DC 数据契约（表单→API→DB→回读全链路映射）→操作前后 DB 只读快照→行级 diff 严格对照→DR 五类业务数据规则求值→data_gate 数据门禁；v2.14 功能覆盖驱动测试与缺陷台账——FUNC-* 每页功能清单（kind 五类 + 文件:行号证据）→finalize 现算覆盖矩阵 feature_gate（interactive/form 未覆盖即 FAIL + SHA256 清单锚定）→跨 run 缺陷台账（信号→工单→修复→回归→close/reopen 状态机 + 登记闸）。
+🎭 基于任务类型动态调度到合适的智能体角色（架构师、产品经理、测试专家、独立开发者、UI 设计师）。支持多智能体协作、共识机制、完整项目生命周期管理、规范驱动开发、代码地图生成、项目理解能力和 UI 设计能力。支持中英文双语。v2.6 新增 Ponytail 决策梯（少写多余代码）、Autonomous 自主迭代模式、Dynamic Workflows 6 大模式、插件热加载，v2.7 新增 UI/UX 巡检分析与视觉回归测试脚本，v2.7.1 修订 AI 诚实降级、真实语义匹配、双宿主清单同步与 v1 死代码清算，v2.8 新增八阶段工作流+文档对照代码审查（六大维度 D1-D6），v2.8.1 八阶段整体构建为一个 Loop（WorkflowLoopController + RollbackStrategy 回退策略），v2.9 新增既有系统理解能力（SU）——黑盒 Web 系统全只读反向理解，v2.9.1 新增 SU 第三阶段"专家详说"（SFD）——五专家分节撰写并装配《系统功能详说文档》；v2.9.2 修复 D1：understanding.json 的 meta.run_status 渲染收口即终态，与 run_meta 一致；v2.10 新增方案撰写全流程——业界调研+四角色交叉评审+共识收敛闭环；v2.11 新增业务动线分析与页面设计闭环——SU 页面发现→5 类断点检测+5 类漏洞扫描→缺失页面 GAP-DESIGN 9 段式设计→多角色评审→执行开发→UI/UX 视觉测试；v2.12 新增浏览器端页面功能与视觉测试闭环——操作点细化→六类数据测试集→用例四角色评审→三宿主（agent-browser / Trae 内置浏览器 / Chrome DevTools MCP）逐一执行→步骤级全程记录与阻碍闭环；v2.13 数据校验闭环——DC 数据契约（表单→API→DB→回读全链路映射）→操作前后 DB 只读快照→行级 diff 严格对照→DR 五类业务数据规则求值→data_gate 数据门禁；v2.14 功能覆盖驱动测试与缺陷台账——FUNC-* 每页功能清单（kind 五类 + 文件:行号证据）→finalize 现算覆盖矩阵 feature_gate（interactive/form 未覆盖即 FAIL + SHA256 清单锚定）→跨 run 缺陷台账（信号→工单→修复→回归→close/reopen 状态机 + 登记闸）；v2.15 新增子代理上下文隔离与外部记忆——每次子代理调用独立 TaskBrief + brief_id 目录，历史/超长字段转存外部记忆 artifact 仅留 memory_id 指针，共享状态/scratchpad/结构化 artifacts/确定性检索与工作集，Brief In / Artifact Out 自动回写结果。
+
+## 🎉 2026 年 12 月最新更新 (v2.15)
+
+> 解决长任务中"单会话背 700 条历史"与"旧 tool_result 全塞 messages 再由 proxy 截断"两类失控：子代理只拿窄上下文简报，跨代理事实落到共享状态文件，需要时按需工具读取。
+
+- ✅ **子代理上下文隔离（TaskBrief）**
+  - 每次子代理调用生成唯一 `brief_id` 与独立目录 `agents/<brief_id>/brief.json|brief.md|result.json`
+  - 简报仅含：objective / scope / success_criteria / constraints / 当前任务工作集指针 / 精简内联上下文
+  - 子代理只使用简报与共享状态，不再假设父会话历史可见
+
+- ✅ **外部记忆（scratchpad / artifact / 检索）**
+  - `scripts/external_memory.py`：共享状态 `state.json` + 追加式 `scratchpad.jsonl` + 结构化 `artifacts/mem-*.json` + 轻量索引
+  - 确定性检索 `search`、按需读取 `get`（默认截断 2000 字符，`--max-chars 0` 读完整）、当前任务 `working-set`
+  - 原子写（临时文件 + fsync + `os.replace`）+ `.lock` 短事务锁 + `memory_id`/`run_id` 路径穿越校验
+  - 写入前脱敏（复用证据层 `sanitize_text`）
+
+- ✅ **历史/超长字段自动转存（不再内联）**
+  - 历史字段（`messages`/`history`/`conversation`/`chat_history`/`transcript`/`tool_results`/`tool_calls`/`events`/`previous_outputs`/`all_outputs`/`full_output`/`raw_context`/`outputs` 等）永不内联
+  - 单字段 > 2000 字符或超总预算 6000 字符 → 转存 `context_blob` artifact，prompt 只留 `field -> memory_id（N 字符，shape）`
+  - 无可用 `state_dir`/`project_root` 时诚实截断标注"未落盘"，不伪造已持久化
+
+- ✅ **Brief In / Artifact Out（结果自动回写）**
+  - `invoke_agent` 调用后将完整输出写入 `kind=agent_result` artifact、追加 scratchpad、更新共享状态 `last_agent/last_memory_id`
+  - 返回结果附带 `brief_id` / `memory_id` / `state_dir` / `brief_path`，父上下文只保留指针
+  - 适配器、`LifecycleStageExecutor`（`<run_dir>/context`，含规划产物/任务完成/验证结果）与 Autonomous `dev/fix/verify` 自动接入
+  - `host_llm_bridge` 请求只携带精简上下文，不再把父会话历史写入 `request_*.json`
+
+- ✅ **CLI 工具**
+  - `scripts/external_memory.py --root <state_dir> put/get/search/working-set/scratchpad/state/stats`
+  - `scripts/context_brief.py --agent <role> --task <text> [--context-file context.json]` 生成独立简报
+  - 完整设计：[docs/dev/CONTEXT_ISOLATION_AND_EXTERNAL_MEMORY.md](docs/dev/CONTEXT_ISOLATION_AND_EXTERNAL_MEMORY.md)
+
+- ✅ **测试与回归 (v2.15)**
+  - `scripts/tests/test_context_isolation_external_memory.py` 19 用例（存储/检索/截断/并发/CLI/简报隔离/诚实降级/结果回写/适配器子进程协议/生命周期集成）
+  - 既有适配器与生命周期融合回归 135 passed
 
 ## 🎉 2026 年 10 月最新更新 (v2.14)
 
@@ -423,6 +458,33 @@ python3 scripts/tests/run_tests.py
 - 自动平台检测：`claude_code` / `trae` / `unknown`
 - 统一 `invoke_agent()` 接口
 - 环境变量检测：`CLAUDE_CODE_ENV` / `TRAE_ENV`
+
+### 子代理上下文隔离与外部记忆 (v2.15 新增)
+大任务不再让单个 agent 背负全量历史，而是拆成独立窄上下文子代理 + 共享外部状态文件：
+- **TaskBrief 简报**：`scripts/context_brief.py` 每次调用生成唯一 `brief_id` 与独立目录
+  `agents/<brief_id>/`；只携带 objective/scope/验收标准/约束/工作集指针
+- **外部记忆**：`scripts/external_memory.py` 提供共享状态 `state.json`、追加式 `scratchpad.jsonl`、
+  结构化 `artifacts/mem-*.json`、确定性检索 `search` 与工作集 `working-set`
+- **历史/超长字段转存**：`messages`/`history`/`tool_results` 等历史字段永不内联，超长字段转存
+  `context_blob` 后仅保留 `memory_id` 指针与按需读取命令
+- **Brief In / Artifact Out**：子代理结果写入 `agent_result` + scratchpad + 共享状态，
+  返回 `memory_id`；适配器/生命周期/Autonomous 自动接入
+- **按需读取**：子代理需要细节时执行
+  `python3 scripts/external_memory.py --root "<state_dir>" get <memory_id>` /
+  `search "<关键词>"`；无需把旧 `tool_result` 全塞进 messages
+- 📄 详细设计：[docs/dev/CONTEXT_ISOLATION_AND_EXTERNAL_MEMORY.md](docs/dev/CONTEXT_ISOLATION_AND_EXTERNAL_MEMORY.md)
+
+```bash
+# 当前任务工作集 / 检索 / 读取
+python3 scripts/external_memory.py --root .gnhf/context working-set --task-id task-1
+python3 scripts/external_memory.py --root .gnhf/context search "greet" --limit 5
+python3 scripts/external_memory.py --root .gnhf/context get mem-... --max-chars 2000
+
+# 手动生成独立任务简报（宿主 LLM 派发子代理）
+python3 scripts/context_brief.py --root .gnhf/context --agent solo-coder \
+  --task "实现 greet 函数" --context-file context.json
+```
+
 ### 既有系统理解能力 SU (v2.9 新增)
 面向**无文档、无源码**的遗留黑盒 Web 系统（配套 MySQL/PostgreSQL 数据库与 Redis 缓存），在**全程只读、零副作用**的前提下自动完成反向理解：
 1. **Playwright 自动登录 + 图式 BFS 遍历** 🕷️
